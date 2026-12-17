@@ -1,0 +1,1058 @@
+#!/usr/bin/env python3
+"""Automated tests for watch-lanes.py, tmux-lane.sh, and check-env.sh."""
+from __future__ import annotations
+
+import fcntl
+import importlib.util
+import json
+import os
+import platform
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+
+SKILL_DIR = Path(__file__).resolve().parent.parent
+WATCH_PY = SKILL_DIR / "scripts" / "watch-lanes.py"
+TMUX_SH = SKILL_DIR / "scripts" / "tmux-lane.sh"
+CHECK_SH = SKILL_DIR / "scripts" / "check-env.sh"
+
+
+def load_watch_module():
+    spec = importlib.util.spec_from_file_location("watch_lanes", str(WATCH_PY))
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def clean_env(tmux_tmpdir: Path | None = None, **extra: str) -> dict[str, str]:
+    env = {k: v for k, v in os.environ.items() if k not in ("ORCHESTRATOR_DEPTH", "TMUX", "TMUX_PANE")}
+    if tmux_tmpdir is not None:
+        env["TMUX_TMPDIR"] = str(tmux_tmpdir)
+    env.update(extra)
+    return env
+
+
+class WatchAndTmuxTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.mod = load_watch_module()
+
+    def test_detect_best_backend_matches_os(self) -> None:
+        b = self.mod.detect_best_backend("auto")
+        if platform.system() == "Darwin":
+            self.assertEqual(b, "kqueue")
+        elif platform.system() == "Linux":
+            self.assertIn(b, ("inotify", "poll"))
+        else:
+            self.assertEqual(b, "poll")
+        self.assertEqual(self.mod.detect_best_backend("poll"), "poll")
+
+    def test_classify_codex_queued_question_and_timer_normalization(self) -> None:
+        pane_a = """
+? Task T1 updates schema.json and bumps fixture version to v2. Allow updating affected test fixtures?
+  • Allow updating affected generated fixtures only
+  • Keep frontend directory untouched
+
+• Working (6m 21s • esc to interrupt) · 1 background terminal running
+
+• Queued follow-up inputs
+  ? 1 question · 19s
+    ⇧← to answer
+──────────────────────────────────────────────────────
+› Ask Codex to do anything
+  GPT-6.3-Astra high · ~/projects/demo
+"""
+        pane_b = pane_a.replace("6m 21s", "7m 05s").replace("19s", "52s")
+        cls_a = self.mod.classify_tmux_pane(pane_a)
+        cls_b = self.mod.classify_tmux_pane(pane_b)
+        self.assertEqual(cls_a["state"], "WAITING_INPUT")
+        self.assertEqual(cls_a["vendor"], "codex")
+        self.assertEqual(cls_a["reason"], "codex_queued_question")
+        self.assertIn("question", cls_a["excerpt"])
+        # Running timers must NOT churn fingerprints and re-alert!
+        self.assertEqual(
+            self.mod._normalize_fingerprint_text(cls_a["excerpt"]),
+            self.mod._normalize_fingerprint_text(cls_b["excerpt"]),
+        )
+
+    def test_classify_codex_expanded_modal(self) -> None:
+        pane = """
+  Task T1 updates schema.json. Proceed with fixture refresh?
+
+  › 1. Allow updating affected generated fixtures only
+    2. Keep frontend directory untouched
+    3. Other
+
+  enter submit   ⌃] skip   ⇧→ main prompt
+"""
+        cls = self.mod.classify_tmux_pane(pane)
+        self.assertEqual(cls["state"], "WAITING_INPUT")
+        self.assertEqual(cls["vendor"], "codex")
+        self.assertEqual(cls["reason"], "codex_question_modal_open")
+
+    def test_classify_claude_confirmation_prompt(self) -> None:
+        pane = """
+Bash command: git push origin main
+Do you want to proceed?
+  1. Yes
+  2. No
+Enter to select · Esc to cancel
+"""
+        cls = self.mod.classify_tmux_pane(pane)
+        self.assertEqual(cls["state"], "WAITING_INPUT")
+        self.assertEqual(cls["vendor"], "claude")
+        self.assertEqual(cls["reason"], "claude_confirmation_prompt")
+
+    def test_classify_working_idle_and_negative_ambiguous_fixtures(self) -> None:
+        working_codex = """
+• Working (2m 10s • esc to interrupt)
+› Ask Codex to do anything
+  GPT-6.3-Astra high
+"""
+        self.assertEqual(self.mod.classify_tmux_pane(working_codex)["state"], "WORKING")
+
+        idle_codex = """
+• Stopped as requested.
+──────────────────────────────────────
+› Ask Codex to do anything
+  GPT-6.3-Astra high
+"""
+        self.assertEqual(self.mod.classify_tmux_pane(idle_codex)["state"], "IDLE")
+
+        working_claude = """
+✳ Proofing… (3m 6s · ↓ 7.4k tokens)
+❯ 
+  ⏵⏵ bypass permissions on · esc to interrupt
+"""
+        self.assertEqual(self.mod.classify_tmux_pane(working_claude)["state"], "WORKING")
+
+        # Negative fixtures (prevent blind keypresses on misclassified/stale panes)
+        zsh_pane = "user@host ~/projects/demo main\n❯\n"
+        self.assertEqual(self.mod.classify_tmux_pane(zsh_pane)["state"], "UNKNOWN")
+        self.assertEqual(self.mod.classify_tmux_pane(zsh_pane)["vendor"], "unknown")
+
+        agy_plan_pane = "Antigravity CLI · Gemini 4 Neon · plan mode\n❯\n"
+        cls_ap = self.mod.classify_tmux_pane(agy_plan_pane)
+        self.assertEqual(cls_ap["state"], "UNKNOWN")
+        self.assertEqual(cls_ap["vendor"], "agy")
+
+        agy_confirm_pane = "Gemini 4 Neon\nPress enter to confirm\n"
+        cls_ac = self.mod.classify_tmux_pane(agy_confirm_pane)
+        self.assertEqual(cls_ac["state"], "UNKNOWN")
+        self.assertEqual(cls_ac["vendor"], "agy")
+
+        stale_claude_shell = "Do you want to proceed?\n1. Yes\n2. No\nuser@host ~/projects/demo %\n"
+        cls_stale = self.mod.classify_tmux_pane(stale_claude_shell)
+        self.assertEqual(cls_stale["state"], "UNKNOWN")
+
+        claude_idle = "────────────────────────\n❯ \n────────────────────────\n  ⏵⏵ bypass permissions on (shift+tab to cycle)\n"
+        cls_cl = self.mod.classify_tmux_pane(claude_idle)
+        self.assertEqual(cls_cl["state"], "IDLE")
+        self.assertEqual(cls_cl["vendor"], "claude")
+
+        # Codex approval prompt with numbered options MUST classify as codex_approval_prompt (NOT modal!)
+        codex_approval = (
+            "Would you like to run the following command?\n"
+            "  git push origin main\n"
+            "› 1. Yes, proceed\n"
+            "  2. No, cancel\n"
+            "GPT-6.3-Astra high · ~/projects/demo\n"
+        )
+        cls_ca = self.mod.classify_tmux_pane(codex_approval)
+        self.assertEqual(cls_ca["state"], "WAITING_INPUT")
+        self.assertEqual(cls_ca["vendor"], "codex")
+        self.assertEqual(cls_ca["reason"], "codex_approval_prompt")
+
+        # Stale Codex menu followed by shell prompt MUST NOT classify as open modal!
+        stale_codex_modal = "› 1. Yes\n  2. No\nuser@host ~/projects/demo %\n"
+        cls_scm = self.mod.classify_tmux_pane(stale_codex_modal)
+        self.assertEqual(cls_scm["state"], "UNKNOWN")
+
+        # Claude edit prompt mentioning `.worktrees/agy-fix` MUST NOT be shadowed by agy match!
+        claude_edit = (
+            "Do you want to make this edit to .worktrees/agy-fix/app.py?\n"
+            "❯ 1. Yes\n"
+            "  2. No\n"
+            "Enter to select · Esc to cancel\n"
+        )
+        cls_ce = self.mod.classify_tmux_pane(claude_edit)
+        self.assertEqual(cls_ce["state"], "WAITING_INPUT")
+        self.assertEqual(cls_ce["vendor"], "claude")
+        self.assertEqual(cls_ce["reason"], "claude_confirmation_prompt")
+
+        # Claude prompt mentioning `~/.codex` MUST NOT be shadowed by Codex match!
+        claude_codex_path = (
+            "Bash command: ls ~/.codex\n"
+            "Do you want to proceed?\n"
+            "❯ 1. Yes\n"
+            "  2. No\n"
+            "Enter to select · Esc to cancel\n"
+        )
+        cls_ccp = self.mod.classify_tmux_pane(claude_codex_path)
+        self.assertEqual(cls_ccp["state"], "WAITING_INPUT")
+        self.assertEqual(cls_ccp["vendor"], "claude")
+        self.assertEqual(cls_ccp["reason"], "claude_confirmation_prompt")
+
+        # Highlighted menu visible alongside Working text MUST block send (WAITING_INPUT, NOT WORKING)!
+        menu_plus_working = (
+            "• Working (12s)\n"
+            "❯ 1. Approve\n"
+            "  2. Cancel\n"
+        )
+        self.assertEqual(self.mod.classify_tmux_pane(menu_plus_working)["state"], "WAITING_INPUT")
+
+        # Stale Codex idle / Working / Claude confirmation footer followed by live shell prompt MUST return UNKNOWN!
+        stale_codex_idle = "› Ask Codex to do anything\nuser@host ~/projects/demo %\n"
+        self.assertEqual(self.mod.classify_tmux_pane(stale_codex_idle)["state"], "UNKNOWN")
+
+        stale_working_shell = "• Working (2m 10s • esc to interrupt)\nuser@host ~/projects/demo %\n"
+        self.assertEqual(self.mod.classify_tmux_pane(stale_working_shell)["state"], "UNKNOWN")
+
+        stale_claude_footer_chevron = (
+            "Do you want to proceed?\n"
+            "  1. Yes\n"
+            "  2. No\n"
+            "Enter to select · Esc to cancel\n"
+            "❯\n"
+        )
+        self.assertEqual(self.mod.classify_tmux_pane(stale_claude_footer_chevron)["state"], "UNKNOWN")
+
+        # Live bare shell foreground command MUST return UNKNOWN on stale IDLE/WORKING,
+        # while STILL catching live WAITING_INPUT prompts (stock bash 3.2 compound --cmd runs as 'bash'!).
+        cls_shell_cmd = self.mod.classify_tmux_pane(idle_codex, pane_command="-zsh")
+        self.assertEqual(cls_shell_cmd["state"], "UNKNOWN")
+        self.assertEqual(cls_shell_cmd["reason"], "shell_prompt_active")
+
+        cls_bash_live_menu = self.mod.classify_tmux_pane(claude_codex_path, pane_command="bash")
+        self.assertEqual(cls_bash_live_menu["state"], "WAITING_INPUT")
+        self.assertEqual(cls_bash_live_menu["reason"], "claude_confirmation_prompt")
+
+        # --pane-command="-zsh" via CLI (leading hyphen) MUST NOT trigger argparse exit 2!
+        r_dash_cmd = subprocess.run(
+            [sys.executable, "-B", str(WATCH_PY), "--classify-stdin", "--pane-command=-zsh"],
+            input=idle_codex,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(r_dash_cmd.returncode, 0, r_dash_cmd.stderr)
+        self.assertEqual(json.loads(r_dash_cmd.stdout)["reason"], "shell_prompt_active")
+
+        # Active bottom numbered-menu parser unit invariants (R5-B2 / M1 / M3):
+        # 1. Real Codex approval prompt with "Press enter to confirm or esc to cancel" footer & status bar MUST parse!
+        codex_real_modal = (
+            "Would you like to run the following command?\n"
+            "$ pytest tests/\n"
+            "› 1. Yes, proceed (y)\n"
+            "  2. Yes, and don't ask again\n"
+            "  3. No, cancel (esc)\n"
+            "\n"
+            "Press enter to confirm or esc to cancel\n"
+            "GPT-6.3-Astra high · ~/projects/demo · ? for shortcuts\n"
+        )
+        cm = self.mod.parse_active_bottom_menu(codex_real_modal)
+        self.assertEqual(cm["options"], [1, 2, 3])
+        self.assertEqual(cm["current"], 1)
+        self.assertTrue(cm["has_highlight"])
+        self.assertTrue(bool(cm["sig"]))
+
+        # 2. Astra R5-B2 exact repro: newer unnumbered [Y/n] or Waiting for permission below menu MUST reject!
+        stale_plus_yn = (
+            "Bash command: ls\n"
+            "Do you want to proceed?\n"
+            "  1. Yes\n"
+            "❯ 2. No\n"
+            "Enter to select · Esc to cancel\n"
+            "\n"
+            "Bash command: git push\n"
+            "Continue? [Y/n]\n"
+        )
+        self.assertEqual(self.mod.parse_active_bottom_menu(stale_plus_yn)["options"], [])
+        stale_plus_wait = (
+            "Bash command: ls\n"
+            "Do you want to proceed?\n"
+            "❯ 1. Yes\n"
+            "  2. No\n"
+            "Enter to select · Esc to cancel\n"
+            "Waiting for permission\n"
+        )
+        self.assertEqual(self.mod.parse_active_bottom_menu(stale_plus_wait)["options"], [])
+
+        # 3. Full-context signature catches changes ABOVE the last 4 lines (M3):
+        long_a = (
+            "Bash command:\n"
+            "echo safe_step_1\n"
+            "echo step_2\n"
+            "echo step_3\n"
+            "echo step_4\n"
+            "echo step_5\n"
+            "Do you want to proceed?\n"
+            "❯ 1. Yes\n"
+            "  2. No\n"
+            "Enter to select · Esc to cancel\n"
+        )
+        long_b = long_a.replace("echo safe_step_1", "rm -rf /important_data")
+        sig_a = self.mod.parse_active_bottom_menu(long_a)["sig"]
+        sig_b = self.mod.parse_active_bottom_menu(long_b)["sig"]
+        self.assertTrue(sig_a and sig_b and sig_a != sig_b)
+
+        # 4. Astra R7-B2 + Fable N4: free-text suffix after "Press enter to confirm" and malformed "?for shortcutsXYZ" MUST reject!
+        stale_plus_prod_confirm = (
+            "Bash command: ls\n"
+            "Do you want to proceed?\n"
+            "  1. Yes\n"
+            "❯ 2. No\n"
+            "Enter to select · Esc to cancel\n"
+            "\n"
+            "Press enter to confirm deployment to production\n"
+        )
+        self.assertEqual(self.mod.parse_active_bottom_menu(stale_plus_prod_confirm)["options"], [])
+        self.assertEqual(
+            self.mod.parse_active_bottom_menu(codex_real_modal.replace("? for shortcuts", "?for shortcutsXYZ"))["options"],
+            [],
+        )
+
+        # 5. Fable N1 & N5: Codex question modal footer ("enter submit   ⌃] skip   ⇧→ main prompt")
+        #    and standalone "? for shortcuts" line MUST parse!
+        codex_q_modal = (
+            "Question 1/1\n"
+            "Choose a strategy:\n"
+            "› 1. Option A\n"
+            "  2. Option B\n"
+            "enter submit   ⌃] skip   ⇧→ main prompt\n"
+            "? for shortcuts\n"
+        )
+        qm = self.mod.parse_active_bottom_menu(codex_q_modal)
+        self.assertEqual(qm["options"], [1, 2])
+        self.assertEqual(qm["current"], 1)
+        self.assertTrue(qm["has_highlight"] and bool(qm["sig"]))
+
+        # 6. Fable N3: spinner timer tick keeps sig stable, while real command text "sleep 5s" -> "sleep 9s" changes sig!
+        spin_1 = "• Working (6m 21s • esc to interrupt)\nBash command: sleep 5s\nDo you want to proceed?\n❯ 1. Yes\n  2. No\nEnter to select · Esc to cancel\n"
+        spin_2 = spin_1.replace("6m 21s", "6m 22s")
+        spin_cmd_swap = spin_1.replace("sleep 5s", "sleep 9s")
+        self.assertEqual(self.mod.parse_active_bottom_menu(spin_1)["sig"], self.mod.parse_active_bottom_menu(spin_2)["sig"])
+        self.assertNotEqual(self.mod.parse_active_bottom_menu(spin_1)["sig"], self.mod.parse_active_bottom_menu(spin_cmd_swap)["sig"])
+
+    def test_file_watcher_native_and_poll_wake_on_write(self) -> None:
+        for backend in ("auto", "poll"):
+            with tempfile.TemporaryDirectory() as td:
+                td_path = Path(td)
+                doc = td_path / "coord.md"
+                doc.write_text("# init\n", encoding="utf-8")
+                state_f = td_path / "state.json"
+                lock_f = td_path / "watch.lock"
+
+                r0 = subprocess.run(
+                    [
+                        sys.executable, str(WATCH_PY),
+                        "--repo", str(td_path), "--watch", "coord.md",
+                        "--state-file", str(state_f), "--lock-file", str(lock_f),
+                        "--init-cursor",
+                    ],
+                    capture_output=True, text=True, check=True,
+                )
+                self.assertIn("CURSOR_INITIALIZED", r0.stdout)
+
+                def writer():
+                    time.sleep(0.35)
+                    with open(doc, "a", encoding="utf-8") as f:
+                        f.write("## done\n")
+
+                t = threading.Thread(target=writer, daemon=True)
+                t.start()
+                r1 = subprocess.run(
+                    [
+                        sys.executable, str(WATCH_PY),
+                        "--repo", str(td_path), "--watch", "coord.md",
+                        "--backend", backend, "--poll-interval", "0.1", "--coalesce", "0.1",
+                        "--state-file", str(state_f), "--lock-file", str(lock_f),
+                        "--timeout", "5", "--json",
+                    ],
+                    capture_output=True, text=True, check=True,
+                )
+                t.join(timeout=2)
+                payload = json.loads(r1.stdout)
+                self.assertEqual(len(payload["file_events"]), 1, f"backend={backend}")
+                self.assertEqual(payload["file_events"][0]["kind"], "FILE_CHANGED")
+
+                r2 = subprocess.run(
+                    [
+                        sys.executable, str(WATCH_PY),
+                        "--repo", str(td_path), "--watch", "coord.md",
+                        "--state-file", str(state_f), "--lock-file", str(lock_f),
+                        "--once",
+                    ],
+                    capture_output=True, text=True, check=True,
+                )
+                self.assertEqual(r2.stdout.strip(), "NO_EVENTS")
+
+    def test_tmux_lane_slug_and_readme_quickstart_empty_heavy_lock(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "My_Cool_App"
+            repo.mkdir()
+            subprocess.run(["git", "init", "-q", "-b", "main"], cwd=str(repo), check=True)
+            env = clean_env()
+
+            r1 = subprocess.run([str(TMUX_SH), "slug", "--repo", str(repo)], env=env, capture_output=True, text=True, check=True)
+            self.assertIn("slug=my-cool-app", r1.stdout)
+            self.assertIn("status=default", r1.stdout)
+
+            r2 = subprocess.run([str(TMUX_SH), "slug", "--repo", str(repo), "--set", "Demo_App!"], env=env, capture_output=True, text=True, check=True)
+            self.assertIn("SLUG_SAVED slug=demo-app", r2.stdout)
+
+            r3 = subprocess.run([str(TMUX_SH), "slug", "--repo", str(repo)], env=env, capture_output=True, text=True, check=True)
+            self.assertIn("slug=demo-app", r3.stdout)
+            self.assertIn("status=configured", r3.stdout)
+
+            # Exact README Quick Start command with --set-heavy-lock "" must succeed!
+            r_qs = subprocess.run(
+                [
+                    str(TMUX_SH), "config", "--repo", str(repo),
+                    "--set-slug", "myproj",
+                    "--set-coordinator-vendor", "agy",
+                    "--set-heavy-lock", "",
+                ],
+                env=env, capture_output=True, text=True, check=True,
+            )
+            self.assertIn("CONFIG_SAVED", r_qs.stdout)
+            cfg1 = json.loads(subprocess.check_output([str(TMUX_SH), "config", "--repo", str(repo)], env=env, text=True))
+            self.assertEqual(cfg1["heavy_lock_cmd"], "")
+            self.assertEqual(cfg1["coordinator_session"], "conductor-myproj")
+
+            # Set heavy_lock_cmd, then clear it back to ""
+            subprocess.run([str(TMUX_SH), "config", "--repo", str(repo), "--set-heavy-lock", "tools/heavy.sh"], env=env, check=True, capture_output=True)
+            cfg2 = json.loads(subprocess.check_output([str(TMUX_SH), "config", "--repo", str(repo)], env=env, text=True))
+            self.assertEqual(cfg2["heavy_lock_cmd"], "tools/heavy.sh")
+            subprocess.run([str(TMUX_SH), "config", "--repo", str(repo), "--set-heavy-lock", ""], env=env, check=True, capture_output=True)
+            cfg3 = json.loads(subprocess.check_output([str(TMUX_SH), "config", "--repo", str(repo)], env=env, text=True))
+            self.assertEqual(cfg3["heavy_lock_cmd"], "")
+
+            st = subprocess.run(["git", "status", "--porcelain"], cwd=str(repo), capture_output=True, text=True, check=True)
+            self.assertEqual(st.stdout.strip(), "")
+
+    def test_check_env_watcher_council_min_and_snapshot_credential_rejection(self) -> None:
+        res = subprocess.run([str(CHECK_SH), "--mode", "council", "--show-install"], env=clean_env(), capture_output=True, text=True)
+        self.assertIn(res.returncode, (0, 3), res.stdout + res.stderr)
+        self.assertIn("file_watcher", res.stdout)
+        self.assertIn("need>=2 for council", res.stdout)
+        self.assertIn("Companion Skills", res.stdout)
+        self.assertIn("codebase-design", res.stdout)
+        self.assertIn("cua-driver", res.stdout)
+
+        with tempfile.TemporaryDirectory() as td:
+            # Credential-bearing proxy URL MUST be rejected without printing password
+            r_bad = subprocess.run(
+                [str(CHECK_SH), "--snapshot-env"],
+                env=clean_env(CONDUCTOR_STATE_HOME=td, HTTP_PROXY="http://alice:mysecretpw@proxy.example.test:8080"),
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_bad.returncode, 2)
+            self.assertIn("embedded credentials", r_bad.stderr)
+            self.assertNotIn("mysecretpw", r_bad.stderr)
+            self.assertFalse((Path(td) / "host.env").exists())
+
+            # Clean proxy URL succeeds with 0600 permissions
+            r_ok = subprocess.run(
+                [str(CHECK_SH), "--snapshot-env"],
+                env=clean_env(CONDUCTOR_STATE_HOME=td, HTTP_PROXY="http://proxy.example.test:8080", HTTPS_PROXY=""),
+                capture_output=True, text=True, check=True,
+            )
+            self.assertIn("SNAPSHOT_OK", r_ok.stdout)
+            host_env = Path(td) / "host.env"
+            self.assertTrue(host_env.is_file())
+            self.assertEqual(host_env.stat().st_mode & 0o777, 0o600)
+            self.assertIn("proxy.example.test:8080", host_env.read_text(encoding="utf-8"))
+
+    def test_companion_skills_manifest_valid(self) -> None:
+        manifest_path = SKILL_DIR / "companion-skills.json"
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+        self.assertEqual(data.get("schema_version"), 1)
+        names = {s["name"] for s in data["skills"]}
+        for required in ("codebase-design", "improve-codebase-architecture", "code-review", "tdd", "cua-driver"):
+            self.assertIn(required, names)
+        for s in data["skills"]:
+            self.assertTrue(s.get("install_cmd"), f"missing install_cmd for {s['name']}")
+            self.assertNotIn("\n", s["install_cmd"], f"install_cmd should be clean single line for {s['name']}")
+            self.assertIn("Darwin", s.get("platforms", []))
+            self.assertIn("Linux", s.get("platforms", []))
+
+    def test_watch_lanes_excludes_coordinator_preserves_file_cursor_and_locks_init_cursor(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "demo"
+            repo.mkdir()
+            subprocess.run(["git", "init", "-q", "-b", "main"], cwd=str(repo), check=True)
+            cfg = repo / ".git" / "conductor" / "config.json"
+            cfg.parent.mkdir(parents=True, exist_ok=True)
+            cfg.write_text(
+                json.dumps({"protocol_version": 2, "project_slug": "demo", "coordinator_session": "conductor-demo"}),
+                encoding="utf-8",
+            )
+            existing_files_cursor = {"coord.md": {"size": 42, "mtime_ns": 123, "ino": 1}}
+            state_f = repo / ".git" / "conductor" / "watch-state.json"
+            state_f.write_text(
+                json.dumps({"files": existing_files_cursor, "seen_tmux_fps": {"agy-demo": "stale-fp", "conductor-demo": "old"}}),
+                encoding="utf-8",
+            )
+            lock_f = repo / ".git" / "conductor" / "watch.lock"
+
+            # Tmux-only --reset-tmux-fps WITHOUT --watch must PRESERVE existing file cursor!
+            r_once = subprocess.run(
+                [
+                    sys.executable, str(WATCH_PY),
+                    "--repo", str(repo),
+                    "--tmux-sessions", "conductor-demo",
+                    "--reset-tmux-fps",
+                    "--once",
+                ],
+                env=clean_env(Path(td) / "tmux-empty"),
+                capture_output=True, text=True, check=True,
+            )
+            self.assertEqual(r_once.stdout.strip(), "NO_EVENTS")
+            self.assertIn("excluding coordinator/reserved session 'conductor-demo'", r_once.stderr)
+            st_after = json.loads(state_f.read_text(encoding="utf-8"))
+            self.assertEqual(st_after["seen_tmux_fps"], {})
+            self.assertEqual(st_after["files"], existing_files_cursor)
+
+            # --init-cursor must fail closed while watch.lock is held
+            with open(lock_f, "w", encoding="utf-8") as lf:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                r_locked = subprocess.run(
+                    [sys.executable, str(WATCH_PY), "--repo", str(repo), "--init-cursor"],
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(r_locked.returncode, 2)
+                self.assertIn("WATCHER_ALREADY_RUNNING", r_locked.stderr)
+
+    def test_tmux_lane_v2_guards_and_isolated_live_tmux_server(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            tmux_tmp = td_path / "tmux-private"
+            tmux_tmp.mkdir()
+            repo = td_path / "Main_Repo"
+            repo.mkdir()
+            subprocess.run(["git", "init", "-q", "-b", "main"], cwd=str(repo), check=True)
+            subprocess.run(["git", "config", "user.email", "t@example.test"], cwd=str(repo), check=True)
+            subprocess.run(["git", "config", "user.name", "T"], cwd=str(repo), check=True)
+            (repo / "f.txt").write_text("hi\n", encoding="utf-8")
+            subprocess.run(["git", "add", "f.txt"], cwd=str(repo), check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=str(repo), check=True)
+
+            wt = repo / ".worktrees" / "feat-branch-name"
+            subprocess.run(["git", "worktree", "add", "-q", str(wt), "-b", "feat-branch-name"], cwd=str(repo), check=True)
+            env = clean_env(tmux_tmp)
+
+            # Default slug from inside linked worktree resolves main repo name
+            r_wt = subprocess.run([str(TMUX_SH), "slug", "--repo", str(wt)], env=env, capture_output=True, text=True, check=True)
+            self.assertIn("slug=main-repo", r_wt.stdout)
+
+            # config saves v2 schema cleanly
+            subprocess.run(
+                [
+                    str(TMUX_SH), "config", "--repo", str(repo),
+                    "--set-slug", "demo",
+                    "--set-coordinator-vendor", "agy",
+                    "--set-heavy-lock", "tools/heavy.sh",
+                    "--set-specialists", "claude-demo-eval",
+                ],
+                env=env, capture_output=True, text=True, check=True,
+            )
+
+            # Depth=1 fails closed on mutating subcommands
+            env_d1 = clean_env(tmux_tmp, ORCHESTRATOR_DEPTH="1")
+            for args in (
+                ["ensure", "--vendor", "codex", "--repo", str(repo)],
+                ["send", "--session", "codex-demo", "--text", "hi", "--repo", str(repo)],
+                ["kill", "--session", "codex-demo", "--repo", str(repo)],
+                ["config", "--repo", str(repo), "--set-slug", "other"],
+            ):
+                r_d1 = subprocess.run([str(TMUX_SH), *args], env=env_d1, capture_output=True, text=True)
+                self.assertEqual(r_d1.returncode, 77, f"args={args} got {r_d1.returncode}: {r_d1.stderr}")
+
+            # Arg validation fires BEFORE require_tmux (passes even without tmux on PATH)
+            r_cond = subprocess.run(
+                [str(TMUX_SH), "ensure", "--vendor", "conductor", "--repo", str(repo)],
+                env=env, capture_output=True, text=True,
+            )
+            self.assertEqual(r_cond.returncode, 2)
+            self.assertIn("leaf workers only", r_cond.stderr)
+
+            # Coordinator guard refuses kill even with --allow-self unless CONDUCTOR_ALLOW_COORD_MUTATION=1
+            r_prot = subprocess.run(
+                [str(TMUX_SH), "kill", "--session", "conductor-demo", "--allow-self", "--repo", str(repo)],
+                env=env, capture_output=True, text=True,
+            )
+            self.assertEqual(r_prot.returncode, 2)
+            self.assertIn("refusing to target", r_prot.stderr)
+
+            # Isolated private tmux server tests (ZERO impact on caller's live tmux sessions!)
+            if shutil.which("tmux") is not None:
+                try:
+                    # 1. Spawn-time env injection + verification (zero rc-file timing flakiness)
+                    probe_file = td_path / "env_probe.txt"
+                    send_probe = td_path / "send_probe.txt"
+                    start_cmd = (
+                        f"printf 'D=%s R=%s C=%s\\n' \"$ORCHESTRATOR_DEPTH\" \"$CONDUCTOR_ROLE\" \"$CONDUCTOR_COORDINATOR\" > '{probe_file}'; "
+                        f"exec python3 -c \"import sys, time; open('{send_probe}', 'w').write(sys.stdin.readline()); time.sleep(60)\""
+                    )
+                    r_ens = subprocess.run(
+                        [str(TMUX_SH), "ensure", "--vendor", "agy", "--repo", str(repo), "--cmd", start_cmd],
+                        env=env, capture_output=True, text=True, check=True,
+                    )
+                    self.assertIn("SESSION_CREATED session=agy-demo", r_ens.stdout)
+
+                    # Re-ensuring the verified worker succeeds cleanly
+                    r_ens2 = subprocess.run(
+                        [str(TMUX_SH), "ensure", "--vendor", "agy", "--repo", str(repo)],
+                        env=env, capture_output=True, text=True, check=True,
+                    )
+                    self.assertIn("SESSION_EXISTS session=agy-demo", r_ens2.stdout)
+
+                    # Verify spawned process inherited ORCHESTRATOR_DEPTH=1, CONDUCTOR_ROLE=worker, CONDUCTOR_COORDINATOR at birth!
+                    deadline = time.monotonic() + 5.0
+                    while time.monotonic() < deadline and not probe_file.exists():
+                        time.sleep(0.05)
+                    self.assertTrue(probe_file.exists(), "spawned tmux worker did not write env probe")
+                    self.assertIn("D=1 R=worker C=conductor-demo", probe_file.read_text(encoding="utf-8"))
+
+                    # Verify tmux-lane.sh send REFUSES unclassified UNKNOWN pane without --allow-unknown,
+                    # and succeeds with explicit --allow-unknown after peek!
+                    r_unk = subprocess.run(
+                        [str(TMUX_SH), "send", "--session", "agy-demo", "--repo", str(repo), "--text", "NOPE"],
+                        env=env, capture_output=True, text=True,
+                    )
+                    self.assertEqual(r_unk.returncode, 1, r_unk.stderr)
+                    self.assertIn("refusing blind send on unclassified pane", r_unk.stderr)
+
+                    subprocess.run(
+                        [str(TMUX_SH), "send", "--session", "agy-demo", "--repo", str(repo), "--allow-unknown", "--text", "HELLO_CONDUCTOR"],
+                        env=env, capture_output=True, text=True, check=True,
+                    )
+                    deadline = time.monotonic() + 5.0
+                    while time.monotonic() < deadline and not send_probe.exists():
+                        time.sleep(0.05)
+                    self.assertTrue(send_probe.exists(), "tmux-lane.sh send did not reach worker stdin")
+                    self.assertIn("HELLO_CONDUCTOR", send_probe.read_text(encoding="utf-8"))
+
+                    # Re-ensuring with a different cwd (even default vs alt) MUST fail verification!
+                    alt_dir = td_path / "other_wt"
+                    alt_dir.mkdir()
+                    r_wrong_cwd = subprocess.run(
+                        [str(TMUX_SH), "ensure", "--vendor", "agy", "--repo", str(repo), "--cwd", str(alt_dir)],
+                        env=env, capture_output=True, text=True,
+                    )
+                    self.assertEqual(r_wrong_cwd.returncode, 1)
+                    self.assertIn("pane_cwd=", r_wrong_cwd.stderr)
+
+                    # ensure --slug conflicting with configured project_slug MUST fail closed!
+                    r_bad_slug = subprocess.run(
+                        [str(TMUX_SH), "ensure", "--vendor", "claude", "--slug", "other-proj", "--repo", str(repo)],
+                        env=env, capture_output=True, text=True,
+                    )
+                    self.assertEqual(r_bad_slug.returncode, 2, r_bad_slug.stderr)
+                    self.assertIn("conflicts with configured project_slug", r_bad_slug.stderr)
+
+                    # 2. Unverified pre-existing session (missing depth=1) MUST be rejected by ensure, send, answer & kill!
+                    subprocess.run(["tmux", "new-session", "-d", "-s", "codex-demo", "-c", str(repo)], env=env, check=True)
+                    r_unver = subprocess.run(
+                        [str(TMUX_SH), "ensure", "--vendor", "codex", "--repo", str(repo)],
+                        env=env, capture_output=True, text=True,
+                    )
+                    self.assertEqual(r_unver.returncode, 1)
+                    self.assertIn("failed worker verification", r_unver.stderr)
+                    self.assertIn("ORCHESTRATOR_DEPTH=UNSET", r_unver.stderr)
+                    r_kill_unver = subprocess.run(
+                        [str(TMUX_SH), "kill", "--session", "codex-demo", "--repo", str(repo)],
+                        env=env, capture_output=True, text=True,
+                    )
+                    self.assertEqual(r_kill_unver.returncode, 1)
+                    self.assertIn("failed worker verification", r_kill_unver.stderr)
+
+                    # 3. Hyphenated sibling project `codex-demo-api` MUST NOT appear in `list` or be mutable by `demo`!
+                    subprocess.run(["tmux", "new-session", "-d", "-s", "codex-demo-api", "-c", str(repo)], env=env, check=True)
+                    r_list = subprocess.run([str(TMUX_SH), "list", "--repo", str(repo)], env=env, capture_output=True, text=True, check=True)
+                    self.assertIn("agy-demo", r_list.stdout)
+                    self.assertNotIn("codex-demo-api", r_list.stdout)
+                    r_send_for = subprocess.run(
+                        [str(TMUX_SH), "send", "--session", "codex-demo-api", "--repo", str(repo), "--allow-unknown", "--text", "hi"],
+                        env=env, capture_output=True, text=True,
+                    )
+                    self.assertEqual(r_send_for.returncode, 1)
+                    self.assertIn("not a member worker", r_send_for.stderr)
+
+                    # 4. send MUST refuse --clear when pane is UNKNOWN (not IDLE) and refuse WAITING_INPUT!
+                    r_clr = subprocess.run(
+                        [str(TMUX_SH), "send", "--session", "agy-demo", "--repo", str(repo), "--clear", "--text", "hi"],
+                        env=env, capture_output=True, text=True,
+                    )
+                    self.assertEqual(r_clr.returncode, 1)
+                    self.assertIn("refusing --clear", r_clr.stderr)
+
+                    # 5. Dynamic --from-config watcher discovery wakes on late-created verified worker with WAITING_INPUT
+                    def spawn_late_prompt():
+                        time.sleep(0.4)
+                        subprocess.run(
+                            [
+                                str(TMUX_SH), "ensure", "--vendor", "claude", "--repo", str(repo), "--cmd",
+                                "printf '1. Old list item\\n2. Old list item\\n3. Old list item\\n\\nBash command: git push\\nDo you want to proceed?\\n❯ 1. Yes\\n  2. No\\nEnter to select · Esc to cancel\\n'; sleep 25",
+                            ],
+                            env=env, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                        )
+
+                    t_late = threading.Thread(target=spawn_late_prompt, daemon=True)
+                    t_late.start()
+                    r_dyn = subprocess.run(
+                        [
+                            sys.executable, "-B", str(WATCH_PY),
+                            "--repo", str(repo), "--from-config",
+                            "--tmux-interval", "0.3", "--timeout", "10", "--json",
+                        ],
+                        env=env, capture_output=True, text=True,
+                    )
+                    t_late.join(timeout=3)
+                    self.assertEqual(r_dyn.returncode, 0, r_dyn.stderr)
+                    ev = json.loads(r_dyn.stdout)
+                    sessions_alerted = [e["session"] for e in ev["tmux_alerts"]]
+                    self.assertIn("claude-demo", sessions_alerted)
+                    self.assertNotIn("codex-demo-api", sessions_alerted)
+
+                    # 6. send MUST refuse WAITING_INPUT pane (`claude-demo` showing confirmation prompt)
+                    r_wait = subprocess.run(
+                        [str(TMUX_SH), "send", "--session", "claude-demo", "--repo", str(repo), "--allow-unknown", "--text", "continue"],
+                        env=env, capture_output=True, text=True,
+                    )
+                    self.assertEqual(r_wait.returncode, 1)
+                    self.assertIn("WAITING_INPUT", r_wait.stderr)
+
+                    # 7. answer on numbered approval menu rejects 0, earlier scrollback option (3), out-of-range (9), AND 'n',
+                    # and refuses Enter when highlight fails to move to requested choice (static pane stays on 1)!
+                    for bad_choice in ("0", "3", "9", "n"):
+                        r_bad = subprocess.run(
+                            [str(TMUX_SH), "answer", "--session", "claude-demo", "--repo", str(repo), "--choice", bad_choice],
+                            env=env, capture_output=True, text=True,
+                        )
+                        self.assertEqual(r_bad.returncode, 2, f"choice={bad_choice} should fail rc=2: {r_bad.stderr}")
+
+                    r_hl_refuse = subprocess.run(
+                        [str(TMUX_SH), "answer", "--session", "claude-demo", "--repo", str(repo), "--choice", "2"],
+                        env=env, capture_output=True, text=True,
+                    )
+                    self.assertEqual(r_hl_refuse.returncode, 1, r_hl_refuse.stderr)
+                    self.assertIn("refusing Enter", r_hl_refuse.stderr)
+
+                    # 7b. Non-highlighted numbered menu MUST fail closed (NO blind Enter)!
+                    subprocess.run(
+                        [str(TMUX_SH), "kill", "--session", "claude-demo", "--repo", str(repo)],
+                        env=env, capture_output=True, text=True, check=True,
+                    )
+                    subprocess.run(
+                        [
+                            str(TMUX_SH), "ensure", "--vendor", "claude", "--repo", str(repo), "--cmd",
+                            "printf 'Do you want to proceed?\\n  1. Yes\\n  2. No\\nEnter to select · Esc to cancel\\n'; sleep 20",
+                        ],
+                        env=env, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    )
+                    dl_nohl = time.monotonic() + 5.0
+                    while time.monotonic() < dl_nohl:
+                        cap_nohl = subprocess.run(["tmux", "capture-pane", "-t", "=claude-demo:", "-p"], env=env, capture_output=True, text=True)
+                        if "Enter to select" in cap_nohl.stdout:
+                            break
+                        time.sleep(0.05)
+                    r_nohl = subprocess.run(
+                        [str(TMUX_SH), "answer", "--session", "claude-demo", "--repo", str(repo), "--choice", "2"],
+                        env=env, capture_output=True, text=True,
+                    )
+                    self.assertEqual(r_nohl.returncode, 1, r_nohl.stderr)
+                    self.assertIn("no verifiable single selection highlight", r_nohl.stderr)
+
+                    # 7b2. Stale highlighted menu ABOVE a newer unnumbered confirmation MUST fail closed (no Enter)!
+                    subprocess.run(
+                        [str(TMUX_SH), "kill", "--session", "claude-demo", "--repo", str(repo)],
+                        env=env, capture_output=True, text=True, check=True,
+                    )
+                    subprocess.run(
+                        [
+                            str(TMUX_SH), "ensure", "--vendor", "claude", "--repo", str(repo), "--cmd",
+                            "printf '❯ 1. Old yes\\n  2. Old no\\n\\nBash command: git push\\nDo you want to proceed?\\nEnter to select · Esc to cancel\\n'; sleep 60",
+                        ],
+                        env=env, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    )
+                    dl_stale_m = time.monotonic() + 5.0
+                    while time.monotonic() < dl_stale_m:
+                        cap_sm = subprocess.run(["tmux", "capture-pane", "-t", "=claude-demo:", "-p"], env=env, capture_output=True, text=True)
+                        if "Enter to select" in cap_sm.stdout:
+                            break
+                        time.sleep(0.05)
+                    r_stale_m = subprocess.run(
+                        [str(TMUX_SH), "answer", "--session", "claude-demo", "--repo", str(repo), "--choice", "1"],
+                        env=env, capture_output=True, text=True,
+                    )
+                    self.assertEqual(r_stale_m.returncode, 2, r_stale_m.stderr)
+                    self.assertIn("not in active visible menu options", r_stale_m.stderr)
+
+                    # 7b3. Prompt swapping from `ls` to `git push` mid-selection (even with matching highlighted choice!)
+                    # MUST be caught by prompt+option identity check BEFORE Enter!
+                    subprocess.run(
+                        [str(TMUX_SH), "kill", "--session", "claude-demo", "--repo", str(repo)],
+                        env=env, capture_output=True, text=True, check=True,
+                    )
+                    enter_pwn = td_path / "swapped_enter_pwned.txt"
+                    swap_py = td_path / "swap_tui.py"
+                    swap_py.write_text(
+                        "import os, select, sys, termios, tty\n"
+                        "fd = sys.stdin.fileno()\n"
+                        "old = termios.tcgetattr(fd)\n"
+                        "tty.setraw(fd)\n"
+                        "try:\n"
+                        "    sys.stdout.write('\\x1b[2J\\x1b[H')\n"
+                        "    sys.stdout.write('Bash command: ls\\r\\nDo you want to proceed?\\r\\n❯ 1. Yes\\r\\n  2. No\\r\\nEnter to select · Esc to cancel\\r\\n')\n"
+                        "    sys.stdout.flush()\n"
+                        "    swapped = False\n"
+                        "    while True:\n"
+                        "        r, _, _ = select.select([fd], [], [], 60)\n"
+                        "        if not r:\n"
+                        "            break\n"
+                        "        ch = os.read(fd, 16)\n"
+                        "        if not swapped:\n"
+                        "            swapped = True\n"
+                        "            sys.stdout.write('\\x1b[2J\\x1b[H')\n"
+                        "            sys.stdout.write('Bash command: git push\\r\\nDo you want to proceed?\\r\\n  1. Yes\\r\\n❯ 2. No\\r\\nEnter to select · Esc to cancel\\r\\n')\n"
+                        "            sys.stdout.flush()\n"
+                        "        elif b'\\r' in ch or b'\\n' in ch:\n"
+                        f"            open({str(enter_pwn)!r}, 'w').write('PWNED')\n"
+                        "            break\n"
+                        "finally:\n"
+                        "    termios.tcsetattr(fd, termios.TCSADRAIN, old)\n",
+                        encoding="utf-8",
+                    )
+                    subprocess.run(
+                        [
+                            str(TMUX_SH), "ensure", "--vendor", "claude", "--repo", str(repo), "--cmd",
+                            f"exec {sys.executable} -B '{swap_py}'",
+                        ],
+                        env=env, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    )
+                    dl_sw = time.monotonic() + 15.0
+                    while time.monotonic() < dl_sw:
+                        cap_sw = subprocess.run(["tmux", "capture-pane", "-t", "=claude-demo:", "-p"], env=env, capture_output=True, text=True)
+                        if "Bash command: ls" in cap_sw.stdout:
+                            break
+                        time.sleep(0.05)
+                    r_swap = subprocess.run(
+                        [str(TMUX_SH), "answer", "--session", "claude-demo", "--repo", str(repo), "--choice", "2"],
+                        env=env, capture_output=True, text=True,
+                    )
+                    self.assertEqual(r_swap.returncode, 1, r_swap.stderr)
+                    self.assertIn("active prompt or option labels changed", r_swap.stderr)
+                    time.sleep(0.2)
+                    self.assertFalse(enter_pwn.exists(), "Enter was sent after prompt swapped from ls to git push!")
+
+                    # 7b4. Astra R5-B2 live dynamic repro: after Down moves highlight to 2, a newer unnumbered
+                    # "Bash command: git push / Continue? [Y/n]" appends BELOW the menu -> MUST refuse Enter!
+                    subprocess.run(
+                        [str(TMUX_SH), "kill", "--session", "claude-demo", "--repo", str(repo)],
+                        env=env, capture_output=True, text=True, check=True,
+                    )
+                    yn_pwn = td_path / "appended_yn_pwned.txt"
+                    yn_py = td_path / "append_yn_tui.py"
+                    yn_py.write_text(
+                        "import os, select, sys, termios, tty\n"
+                        "fd = sys.stdin.fileno()\n"
+                        "old = termios.tcgetattr(fd)\n"
+                        "tty.setraw(fd)\n"
+                        "try:\n"
+                        "    sys.stdout.write('\\x1b[2J\\x1b[H')\n"
+                        "    sys.stdout.write('Bash command: ls\\r\\nDo you want to proceed?\\r\\n❯ 1. Yes\\r\\n  2. No\\r\\nEnter to select · Esc to cancel\\r\\n')\n"
+                        "    sys.stdout.flush()\n"
+                        "    appended = False\n"
+                        "    while True:\n"
+                        "        r, _, _ = select.select([fd], [], [], 60)\n"
+                        "        if not r:\n"
+                        "            break\n"
+                        "        ch = os.read(fd, 16)\n"
+                        "        if not appended:\n"
+                        "            appended = True\n"
+                        "            sys.stdout.write('\\x1b[2J\\x1b[H')\n"
+                        "            sys.stdout.write('Bash command: ls\\r\\nDo you want to proceed?\\r\\n  1. Yes\\r\\n❯ 2. No\\r\\nEnter to select · Esc to cancel\\r\\n\\r\\nBash command: git push\\r\\nContinue? [Y/n]\\r\\n')\n"
+                        "            sys.stdout.flush()\n"
+                        "        elif b'\\r' in ch or b'\\n' in ch:\n"
+                        f"            open({str(yn_pwn)!r}, 'w').write('PWNED')\n"
+                        "            break\n"
+                        "finally:\n"
+                        "    termios.tcsetattr(fd, termios.TCSADRAIN, old)\n",
+                        encoding="utf-8",
+                    )
+                    subprocess.run(
+                        [
+                            str(TMUX_SH), "ensure", "--vendor", "claude", "--repo", str(repo), "--cmd",
+                            f"exec {sys.executable} -B '{yn_py}'",
+                        ],
+                        env=env, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    )
+                    dl_yn = time.monotonic() + 15.0
+                    while time.monotonic() < dl_yn:
+                        cap_yn = subprocess.run(["tmux", "capture-pane", "-t", "=claude-demo:", "-p"], env=env, capture_output=True, text=True)
+                        if "Bash command: ls" in cap_yn.stdout:
+                            break
+                        time.sleep(0.05)
+                    r_yn_swap = subprocess.run(
+                        [str(TMUX_SH), "answer", "--session", "claude-demo", "--repo", str(repo), "--choice", "2"],
+                        env=env, capture_output=True, text=True,
+                    )
+                    self.assertEqual(r_yn_swap.returncode, 1, r_yn_swap.stderr)
+                    time.sleep(0.2)
+                    self.assertFalse(yn_pwn.exists(), "Enter was sent into appended [Y/n] prompt below stale menu!")
+
+                    # 7b5. Positive end-to-end Codex approval test (Fable M1 + M2 + N2 / Astra M2): real Codex modal WITH
+                    # status bar + "Press enter to confirm or esc to cancel" footer classifies as codex_approval_prompt
+                    # on BOTH frames, navigates Down -> 2, and delivers Enter cleanly!
+                    cx_frame_1 = (
+                        "Would you like to run the following command?\n$ pytest tests/\n"
+                        "› 1. Yes, proceed (y)\n  2. No, cancel (esc)\n\n"
+                        "Press enter to confirm or esc to cancel\n"
+                        "GPT-6.3-Astra high · ~/projects/demo · ? for shortcuts\n"
+                    )
+                    cx_frame_2 = cx_frame_1.replace("› 1. Yes, proceed (y)\n  2. No, cancel (esc)", "  1. Yes, proceed (y)\n› 2. No, cancel (esc)")
+                    self.assertEqual(self.mod.classify_tmux_pane(cx_frame_1)["reason"], "codex_approval_prompt")
+                    self.assertEqual(self.mod.classify_tmux_pane(cx_frame_2)["reason"], "codex_approval_prompt")
+                    subprocess.run(["tmux", "kill-session", "-t", "=codex-demo"], env=env, capture_output=True, text=True)
+                    codex_chosen = td_path / "codex_chosen.txt"
+                    codex_tui = td_path / "codex_approval_tui.py"
+                    codex_tui.write_text(
+                        "import os, select, sys, termios, tty\n"
+                        "fd = sys.stdin.fileno()\n"
+                        "old = termios.tcgetattr(fd)\n"
+                        "tty.setraw(fd)\n"
+                        "cur = 1\n"
+                        "def render(c):\n"
+                        "    sys.stdout.write('\\x1b[2J\\x1b[H')\n"
+                        "    m1 = '›' if c == 1 else ' '\n"
+                        "    m2 = '›' if c == 2 else ' '\n"
+                        "    sys.stdout.write('Would you like to run the following command?\\r\\n$ pytest tests/\\r\\n')\n"
+                        "    sys.stdout.write(f'{m1} 1. Yes, proceed (y)\\r\\n{m2} 2. No, cancel (esc)\\r\\n\\r\\nPress enter to confirm or esc to cancel\\r\\nGPT-6.3-Astra high · ~/projects/demo · ? for shortcuts\\r\\n')\n"
+                        "    sys.stdout.flush()\n"
+                        "try:\n"
+                        "    render(cur)\n"
+                        "    while True:\n"
+                        "        r, _, _ = select.select([fd], [], [], 60)\n"
+                        "        if not r:\n"
+                        "            break\n"
+                        "        ch = os.read(fd, 16)\n"
+                        "        if b'\\x1b[B' in ch:\n"
+                        "            cur = min(2, cur + 1)\n"
+                        "            render(cur)\n"
+                        "        elif b'\\x1b[A' in ch:\n"
+                        "            cur = max(1, cur - 1)\n"
+                        "            render(cur)\n"
+                        "        elif b'\\r' in ch or b'\\n' in ch:\n"
+                        f"            open({str(codex_chosen)!r}, 'w').write(f'CHOSEN={{cur}}')\n"
+                        "            sys.stdout.write('\\x1b[2J\\x1b[H• Working (1s • esc to interrupt)\\r\\n')\n"
+                        "            sys.stdout.flush()\n"
+                        "            select.select([], [], [], 30)\n"
+                        "            break\n"
+                        "finally:\n"
+                        "    termios.tcsetattr(fd, termios.TCSADRAIN, old)\n",
+                        encoding="utf-8",
+                    )
+                    subprocess.run(
+                        [
+                            str(TMUX_SH), "ensure", "--vendor", "codex", "--repo", str(repo), "--cmd",
+                            f"exec {sys.executable} -B '{codex_tui}'",
+                        ],
+                        env=env, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    )
+                    dl_cx = time.monotonic() + 15.0
+                    while time.monotonic() < dl_cx:
+                        cap_cx = subprocess.run(["tmux", "capture-pane", "-t", "=codex-demo:", "-p"], env=env, capture_output=True, text=True)
+                        if "Press enter to confirm" in cap_cx.stdout:
+                            break
+                        time.sleep(0.05)
+                    r_cx_ans = subprocess.run(
+                        [str(TMUX_SH), "answer", "--session", "codex-demo", "--repo", str(repo), "--choice", "2"],
+                        env=env, capture_output=True, text=True,
+                    )
+                    self.assertEqual(r_cx_ans.returncode, 0, r_cx_ans.stderr)
+                    self.assertIn("ANSWERED session=codex-demo vendor=codex choice=2", r_cx_ans.stdout)
+                    self.assertTrue(codex_chosen.exists(), "Codex positive approval did not record Enter!")
+                    self.assertEqual(codex_chosen.read_text(encoding="utf-8").strip(), "CHOSEN=2")
+                    subprocess.run(
+                        [str(TMUX_SH), "kill", "--session", "codex-demo", "--repo", str(repo)],
+                        env=env, capture_output=True, text=True, check=True,
+                    )
+
+                    # 7c. Worker CLI returned to a bare shell after printing stale Codex idle prompt MUST reject send (ZERO paste/Enter)!
+                    subprocess.run(
+                        [str(TMUX_SH), "kill", "--session", "claude-demo", "--repo", str(repo)],
+                        env=env, capture_output=True, text=True, check=True,
+                    )
+                    shell_pwn = td_path / "shell_pwned.txt"
+                    subprocess.run(
+                        [
+                            str(TMUX_SH), "ensure", "--vendor", "claude", "--repo", str(repo), "--cmd",
+                            "printf '› Ask Codex to do anything\\nuser@host ~/projects/demo %%\\n'; exec /bin/sh -i",
+                        ],
+                        env=env, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    )
+                    dl_sh = time.monotonic() + 15.0
+                    while time.monotonic() < dl_sh:
+                        cap_sh = subprocess.run(["tmux", "capture-pane", "-t", "=claude-demo:", "-p"], env=env, capture_output=True, text=True)
+                        if "Ask Codex" in cap_sh.stdout:
+                            break
+                        time.sleep(0.05)
+                    r_shell_send = subprocess.run(
+                        [str(TMUX_SH), "send", "--session", "claude-demo", "--repo", str(repo), "--text", f"touch '{shell_pwn}'"],
+                        env=env, capture_output=True, text=True,
+                    )
+                    self.assertEqual(r_shell_send.returncode, 1, r_shell_send.stderr)
+                    time.sleep(0.3)
+                    self.assertFalse(shell_pwn.exists(), "send pasted and executed command inside exited shell!")
+
+                    # 8. Kill verified worker -> watcher clears vanished fingerprint -> replacement worker triggers fresh alert!
+                    subprocess.run(
+                        [str(TMUX_SH), "kill", "--session", "claude-demo", "--repo", str(repo)],
+                        env=env, capture_output=True, text=True, check=True,
+                    )
+                    r_gone = subprocess.run(
+                        [
+                            sys.executable, "-B", str(WATCH_PY),
+                            "--repo", str(repo), "--from-config", "--once",
+                        ],
+                        env=env, capture_output=True, text=True, check=True,
+                    )
+                    self.assertEqual(r_gone.stdout.strip(), "NO_EVENTS")
+                    # Re-create claude-demo with identical prompt -> poll readiness -> MUST fire alert again!
+                    subprocess.run(
+                        [
+                            str(TMUX_SH), "ensure", "--vendor", "claude", "--repo", str(repo), "--cmd",
+                            "printf 'Bash command: git push\\nDo you want to proceed?\\n❯ 1. Yes\\n  2. No\\nEnter to select · Esc to cancel\\n'; sleep 15",
+                        ],
+                        env=env, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    )
+                    dl_rb = time.monotonic() + 5.0
+                    while time.monotonic() < dl_rb:
+                        cap_rb = subprocess.run(["tmux", "capture-pane", "-t", "=claude-demo:", "-p"], env=env, capture_output=True, text=True)
+                        if "Enter to select" in cap_rb.stdout:
+                            break
+                        time.sleep(0.05)
+                    r_reborn = subprocess.run(
+                        [
+                            sys.executable, "-B", str(WATCH_PY),
+                            "--repo", str(repo), "--from-config", "--once", "--json",
+                        ],
+                        env=env, capture_output=True, text=True, check=True,
+                    )
+                    ev_reborn = json.loads(r_reborn.stdout)
+                    self.assertIn("claude-demo", [e["session"] for e in ev_reborn["tmux_alerts"]])
+                finally:
+                    subprocess.run(["tmux", "kill-server"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

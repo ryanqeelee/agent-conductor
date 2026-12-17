@@ -1,0 +1,94 @@
+{
+  "schema_version": 1,
+  "canonical_dir": "~/.agents/skills",
+  "agent_link_dirs": [
+    "~/.claude/skills",
+    "~/.codex/skills",
+    "~/.gemini/skills",
+    "~/.gemini/antigravity-cli/skills"
+  ],
+  "skills": [
+    {
+      "name": "codebase-design",
+      "category": "architecture",
+      "tier": "recommended",
+      "role": "Pre-code seam design, deep modules, and DESIGN-IT-TWICE interface comparison",
+      "when_used": "Step 1 (Plan & Slice) and pre-code seam checks for non-trivial changes",
+      "source": "mattpocock/skills",
+      "install_cmd": "npx skills add mattpocock/skills --skill codebase-design -g",
+      "platforms": ["Darwin", "Linux"]
+    },
+    {
+      "name": "improve-codebase-architecture",
+      "category": "architecture",
+      "tier": "recommended",
+      "role": "Identify and refactor overloaded seams or monolithic files before scaling",
+      "when_used": "Scale inflection triggers (>=3 peer entities, core file >1,500 lines, or recurring merge conflicts)",
+      "source": "mattpocock/skills",
+      "install_cmd": "npx skills add mattpocock/skills --skill improve-codebase-architecture -g",
+      "platforms": ["Darwin", "Linux"]
+    },
+    {
+      "name": "domain-modeling",
+      "category": "architecture",
+      "tier": "recommended",
+      "role": "Sharpen shared terminology, GLOSSARY.md, and ADRs for core domain concepts",
+      "when_used": "Multi-module domain boundary changes or architecture councils",
+      "source": "mattpocock/skills",
+      "install_cmd": "npx skills add mattpocock/skills --skill domain-modeling -g",
+      "platforms": ["Darwin", "Linux"]
+    },
+    {
+      "name": "code-review",
+      "category": "review",
+      "tier": "recommended",
+      "role": "Two-axis independent review (Coding Standards + Spec fidelity)",
+      "when_used": "Step 3 independent cross-vendor post-code reviews",
+      "source": "mattpocock/skills",
+      "install_cmd": "npx skills add mattpocock/skills --skill code-review -g",
+      "platforms": ["Darwin", "Linux"]
+    },
+    {
+      "name": "tdd",
+      "category": "quality",
+      "tier": "recommended",
+      "role": "Red-green-refactor workflow ensuring tests fail before fixes and never weaken assertions",
+      "when_used": "Implementation worker briefs for bug fixes and feature verification",
+      "source": "mattpocock/skills",
+      "install_cmd": "npx skills add mattpocock/skills --skill tdd -g",
+      "platforms": ["Darwin", "Linux"]
+    },
+    {
+      "name": "diagnosing-bugs",
+      "category": "quality",
+      "tier": "recommended",
+      "role": "Evidence-driven root-cause diagnosis loop for hard bugs and regressions",
+      "when_used": "When circuit breakers or verification expose non-trivial defects",
+      "source": "mattpocock/skills",
+      "install_cmd": "npx skills add mattpocock/skills --skill diagnosing-bugs -g",
+      "platforms": ["Darwin", "Linux"]
+    },
+    {
+      "name": "resolving-merge-conflicts",
+      "category": "git",
+      "tier": "recommended",
+      "role": "Safe merge/rebase conflict resolution without dropping constraints or tests",
+      "when_used": "Step 4 when main advances before squash-merge",
+      "source": "mattpocock/skills",
+      "install_cmd": "npx skills add mattpocock/skills --skill resolving-merge-conflicts -g",
+      "platforms": ["Darwin", "Linux"]
+    },
+    {
+      "name": "cua-driver",
+      "category": "ui-verification",
+      "tier": "optional",
+      "role": "Native GUI & real-browser end-to-end driving, accessibility tree snapshots, and visual verification",
+      "when_used": "UI write-path acceptance walkthroughs and real desktop/browser verification (optional on headless backend servers)",
+      "source": "cua-driver",
+      "required_bin": "cua-driver",
+      "homepage": "https://cua.ai/docs/cua-driver",
+      "install_cmd": "cua-driver skills install",
+      "platforms": ["Darwin", "Linux"]
+    }
+  ]
+}

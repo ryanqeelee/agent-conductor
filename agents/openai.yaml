@@ -1,0 +1,7 @@
+interface:
+  display_name: "Conductor"
+  short_description: "Coordinate isolated cross-vendor engineering and review"
+  default_prompt: "Use $conductor to coordinate this repository task within my existing authorization."
+
+policy:
+  allow_implicit_invocation: false
