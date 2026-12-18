@@ -117,6 +117,17 @@ _WORKING_RE = re.compile(
     r"(?:•\s*Working\s*\(|•\s*Waiting for background terminal|Proofing…|Thinking…|Running\s+\d+\s+shell\s+command|esc to interrupt)",
     re.IGNORECASE,
 )
+_QUOTA_LIMIT_RE = re.compile(
+    r"(?:"
+    r"^\s*(?:└|■|✕|✗|⚠|ERROR:|•\s*Server is busy, reconnecting\b)[^\n]*"
+    r"(?:429\s+Too\s+Many\s+Requests|Exceeded\s+retry\s+limit|usage\s+limit|rate\s+limit|insufficient_quota|RESOURCE_EXHAUSTED|credit\s+balance|out\s+of\s+credits|quota\s+exceeded|hit\s+your\s+(?:usage\s+)?limit|exhausted\s+your\s+capacity)"
+    r"|You['’]ve\s+hit\s+your\s+(?:usage\s+)?limit"
+    r"|Your\s+credit\s+balance\s+is\s+too\s+low"
+    r"|You\s+have\s+exhausted\s+your\s+capacity"
+    r"|Exceeded\s+retry\s+limit,\s+last\s+status:\s*429"
+    r")",
+    re.IGNORECASE | re.MULTILINE,
+)
 _CODEX_IDLE_RE = re.compile(r"›\s*Ask Codex to do anything")
 _CLAUDE_IDLE_PROMPT_RE = re.compile(r"^\s*❯\s*$", re.MULTILINE)
 _SHELL_PROMPT_RE = re.compile(r"(?:^[^\n]*[$#%]\s*$|^\s*❯\s*$)")
@@ -139,11 +150,12 @@ _CODEX_CONTEXT_RE = re.compile(
     re.IGNORECASE,
 )
 _TIMER_TOKEN_RE = re.compile(r"\b(?:\d+h\s*\d+m|\d+m\s*\d+s|\d+s)\b")
+_RECONNECT_ATTEMPT_RE = re.compile(r"\breconnecting\s+\d+/\d+\b", re.IGNORECASE)
 
 
 def _normalize_fingerprint_text(text: str) -> str:
-    """Strip volatile timer counters (e.g. '19s', '6m 21s') so one prompt keeps a stable fingerprint."""
-    return _TIMER_TOKEN_RE.sub("<T>", text)
+    """Strip volatile timer/retry counters so one prompt or rate-limit banner keeps a stable fingerprint."""
+    return _RECONNECT_ATTEMPT_RE.sub("reconnecting <N>", _TIMER_TOKEN_RE.sub("<T>", text))
 
 
 def _is_bare_shell_command(pane_command: str) -> bool:
@@ -273,17 +285,7 @@ def classify_tmux_pane(text: str, pane_command: str = "") -> dict[str, str]:
             "excerpt": "\n".join(nonempty[-8:])[:500],
         }
 
-    # Unrecognized Antigravity/Gemini TUI: return honest UNKNOWN until verified Gemini fixtures exist.
-    if has_agy:
-        return {
-            "state": "UNKNOWN",
-            "vendor": "agy",
-            "reason": "unclassified_agy_prompt",
-            "hint": "",
-            "excerpt": last_nonempty[:160],
-        }
-
-    # If the tmux pane's foreground process is a bare shell, NEVER authorize WORKING or IDLE from stale scrollback!
+    # If the tmux pane's foreground process is a bare shell, NEVER authorize WORKING, IDLE, or RATE_LIMITED from stale scrollback!
     if _is_bare_shell_command(pane_command):
         return {
             "state": "UNKNOWN",
@@ -293,14 +295,51 @@ def classify_tmux_pane(text: str, pane_command: str = "") -> dict[str, str]:
             "excerpt": last_nonempty[:160],
         }
 
-    # Trailing shell prompt guard: if the pane returned to a live shell prompt ($/#/%), stale WORKING/IDLE
-    # scrollback MUST NOT authorize sending briefs as shell commands!
+    # Trailing shell prompt guard: if the pane returned to a live shell prompt ($/#/%), stale WORKING/IDLE/RATE_LIMITED
+    # scrollback MUST NOT authorize sending briefs as shell commands or fire stale rate-limit alerts!
     if _NON_CHEVRON_SHELL_PROMPT_RE.search(last_nonempty):
         return {
             "state": "UNKNOWN",
             "vendor": "unknown",
             "reason": "trailing_shell_prompt",
             "hint": "Pane appears to have returned to a shell prompt; inspect before sending",
+            "excerpt": last_nonempty[:160],
+        }
+
+    # 1b. Quota exhaustion / 429 rate-limit banners MUST be caught BEFORE `_WORKING_RE` (e.g. Codex prints
+    # `• Server is busy, reconnecting 1/5 (... • esc to interrupt)` above `└ Exceeded retry limit, last status: 429 Too Many Requests`).
+    if _QUOTA_LIMIT_RE.search(bottom) and not _has_trailing_shell_prompt(tail, _QUOTA_LIMIT_RE):
+        rl_vendor = "agy" if has_agy else ("claude" if has_claude else ("codex" if has_codex else "unknown"))
+        excerpt = _extract_prompt_excerpt(
+            lines,
+            (
+                "429 Too Many Requests",
+                "Exceeded retry limit",
+                "Server is busy",
+                "usage limit",
+                "rate limit",
+                "hit your limit",
+                "credit balance",
+                "RESOURCE_EXHAUSTED",
+                "exhausted your capacity",
+                "quota",
+            ),
+        )
+        return {
+            "state": "RATE_LIMITED",
+            "vendor": rl_vendor,
+            "reason": "quota_or_rate_limit",
+            "hint": "Vendor hit quota/429 rate limit — notify user for quota reset or fail over to fallback model/vendor",
+            "excerpt": excerpt,
+        }
+
+    # Unrecognized Antigravity/Gemini TUI: return honest UNKNOWN until verified Gemini fixtures exist.
+    if has_agy:
+        return {
+            "state": "UNKNOWN",
+            "vendor": "agy",
+            "reason": "unclassified_agy_prompt",
+            "hint": "",
             "excerpt": last_nonempty[:160],
         }
 
@@ -378,6 +417,8 @@ _MENU_FOOTER_SEGMENT_RE = re.compile(
     r"ctrl\+[a-z] to (?:explain|expand|cancel|toggle|edit)|"
     r"(?:⌃|ctrl\+)\]?\s*skip|"
     r"⇧→\s*main prompt|"
+    r"⇧←\s*next question|"
+    r"⇧→\s*prev(?:ious)? question|"
     r"(?:use\s+)?(?:↑/↓|arrow keys)(?:\s+to\s+(?:move|navigate|select))?|"
     r"type something\.?|"
     r"←\s*for agents|"
@@ -549,13 +590,13 @@ def inspect_tmux_sessions(sessions: list[str], *, alert_missing: bool = True) ->
         )
         pane_cmd = cmd_res.stdout.strip() if cmd_res.returncode == 0 else ""
         info = classify_tmux_pane(cap.stdout, pane_command=pane_cmd)
-        if info["state"] == "WAITING_INPUT":
+        if info["state"] in ("WAITING_INPUT", "RATE_LIMITED"):
             norm_excerpt = _normalize_fingerprint_text(info["excerpt"])
             fp_src = f"{sess}:{info['reason']}:{norm_excerpt}"
             fp = hashlib.sha256(fp_src.encode("utf-8", errors="replace")).hexdigest()[:16]
             alerts.append(
                 {
-                    "kind": "TMUX_WAITING_INPUT",
+                    "kind": "TMUX_WAITING_INPUT" if info["state"] == "WAITING_INPUT" else "TMUX_RATE_LIMITED",
                     "session": sess,
                     "vendor": info["vendor"],
                     "reason": info["reason"],

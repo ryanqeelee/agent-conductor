@@ -341,6 +341,71 @@ Enter to select · Esc to cancel
         self.assertEqual(self.mod.parse_active_bottom_menu(spin_1)["sig"], self.mod.parse_active_bottom_menu(spin_2)["sig"])
         self.assertNotEqual(self.mod.parse_active_bottom_menu(spin_1)["sig"], self.mod.parse_active_bottom_menu(spin_cmd_swap)["sig"])
 
+        # 7. Multi-question Codex modal ("⇧← next question" footer) MUST parse cleanly!
+        codex_multi_q = (
+            "  1 of 3\n"
+            "  Pick option:\n"
+            "  › 1. Option A\n"
+            "    2. Option B\n"
+            "    3. Other\n"
+            "  enter submit   ⌃] skip   ⇧→ main prompt\n"
+            "  ⇧← next question\n"
+        )
+        mq = self.mod.parse_active_bottom_menu(codex_multi_q)
+        self.assertEqual(mq["options"], [1, 2, 3])
+        self.assertEqual(mq["current"], 1)
+        self.assertTrue(mq["has_highlight"] and bool(mq["sig"]))
+
+    def test_quota_and_rate_limit_detection(self) -> None:
+        # 1. Exact Codex 429 / Exceeded retry limit alongside `esc to interrupt` MUST return RATE_LIMITED, NOT WORKING!
+        codex_429_a = (
+            "• Server is busy, reconnecting 1/5 (54m 28s • esc to interrupt) · 1 background…\n"
+            "  └ Exceeded retry limit, last status: 429 Too Many Requests\n"
+            "› Ask Codex to do anything\n"
+            "  GPT-6.3-Astra high · ~/projects/demo · Main [default]\n"
+        )
+        codex_429_b = codex_429_a.replace("1/5 (54m 28s", "2/5 (55m 08s")
+        cls_a = self.mod.classify_tmux_pane(codex_429_a, pane_command="codex")
+        cls_b = self.mod.classify_tmux_pane(codex_429_b, pane_command="codex")
+        self.assertEqual(cls_a["state"], "RATE_LIMITED")
+        self.assertEqual(cls_a["vendor"], "codex")
+        self.assertEqual(cls_a["reason"], "quota_or_rate_limit")
+        self.assertEqual(
+            self.mod._normalize_fingerprint_text(cls_a["excerpt"]),
+            self.mod._normalize_fingerprint_text(cls_b["excerpt"]),
+        )
+
+        # 2. Claude quota banner -> RATE_LIMITED (claude)
+        claude_limit = (
+            "✕ You've hit your limit · resets 2pm\n"
+            "❯ \n"
+            "bypass permissions on (shift+tab to cycle)\n"
+        )
+        cls_c = self.mod.classify_tmux_pane(claude_limit, pane_command="claude")
+        self.assertEqual(cls_c["state"], "RATE_LIMITED")
+        self.assertEqual(cls_c["vendor"], "claude")
+
+        # 3. Gemini / Agy RESOURCE_EXHAUSTED banner -> RATE_LIMITED (agy)
+        agy_limit = (
+            "ERROR: RESOURCE_EXHAUSTED: You have exhausted your capacity\n"
+            "Gemini 4 Neon · Antigravity\n"
+        )
+        cls_g = self.mod.classify_tmux_pane(agy_limit, pane_command="agy")
+        self.assertEqual(cls_g["state"], "RATE_LIMITED")
+        self.assertEqual(cls_g["vendor"], "agy")
+
+        # 4. Negative: bare shell with stale 429 output MUST stay UNKNOWN (never false-alarm!)
+        self.assertEqual(self.mod.classify_tmux_pane(codex_429_a, pane_command="-zsh")["state"], "UNKNOWN")
+
+        # 5. Negative: ordinary test/code log mentioning HTTP 429 MUST stay WORKING!
+        normal_429_test = (
+            "  PASS tests/http_retry.test.ts (handles status 429 retry)\n"
+            "• Working (12s • esc to interrupt)\n"
+            "› Ask Codex to do anything\n"
+            "  GPT-6.3-Astra high · ~/projects/demo\n"
+        )
+        self.assertEqual(self.mod.classify_tmux_pane(normal_429_test, pane_command="codex")["state"], "WORKING")
+
     def test_file_watcher_native_and_poll_wake_on_write(self) -> None:
         for backend in ("auto", "poll"):
             with tempfile.TemporaryDirectory() as td:
