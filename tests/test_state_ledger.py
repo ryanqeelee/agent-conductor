@@ -2,9 +2,12 @@
 """Automated tests for conductor's state-ledger.sh & conductor_lib project scoping."""
 from __future__ import annotations
 
+import fcntl
+import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -25,8 +28,8 @@ class StateLedgerTests(unittest.TestCase):
         self.tmp = Path(tempfile.mkdtemp(prefix="conductor-ledger-test-"))
         self.repo = self.tmp / "my repo"
         self.repo.mkdir()
-        self.tmux_tmpdir = self.tmp / "tmux-sock"
-        self.tmux_tmpdir.mkdir()
+        # Keep TMUX_TMPDIR short (<104-byte macOS sockaddr_un.sun_path limit)
+        self.tmux_tmpdir = Path(tempfile.mkdtemp(prefix="ct-", dir="/tmp"))
         self._git("init", "-q", "-b", "main")
         self._git("config", "user.email", "test@example.test")
         self._git("config", "user.name", "Test")
@@ -39,10 +42,25 @@ class StateLedgerTests(unittest.TestCase):
 
     def tearDown(self) -> None:
         shutil.rmtree(self.tmp, ignore_errors=True)
+        shutil.rmtree(self.tmux_tmpdir, ignore_errors=True)
 
     def _clean_env(self, **extra: str) -> dict[str, str]:
-        env = {k: v for k, v in os.environ.items() if k not in ("ORCHESTRATOR_DEPTH", "TMUX", "TMUX_PANE")}
+        env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in (
+                "ORCHESTRATOR_DEPTH",
+                "CONDUCTOR_EPOCH",
+                "CONDUCTOR_EPOCH_SCOPE",
+                "ANTIGRAVITY_CONVERSATION_ID",
+                "ANTIGRAVITY_LS_ADDRESS",
+                "ANTIGRAVITY_CSRF_TOKEN",
+                "TMUX",
+                "TMUX_PANE",
+            )
+        }
         env["TMUX_TMPDIR"] = str(self.tmux_tmpdir)
+        env["CONDUCTOR_RSI_HOME"] = ""
         env.update(extra)
         return env
 
@@ -275,6 +293,150 @@ class StateLedgerTests(unittest.TestCase):
         r_div = self._run("audit", "--strict-pareto")
         self.assertNotEqual(r_div.returncode, 0)
         self.assertIn("NORTH_STAR_DIVERGED", r_div.stdout)
+
+    def test_rotation_status_rotate_checkpoint_epoch_fence_and_rsi_surface(self) -> None:
+        # 1. rotation-status: missing -> UNKNOWN, 0 -> OK, 1 -> ROTATE_SOON, 2 -> ROTATE_NOW
+        r_unk = self._run("rotation-status", "--transcript", str(self.tmp / "missing.jsonl"))
+        self.assertEqual(r_unk.returncode, 0)
+        self.assertIn("ROTATION_STATUS=UNKNOWN", r_unk.stdout)
+
+        tfile = self.tmp / "transcript.jsonl"
+        tfile.write_text('{"type":"USER","text":"hi"}\n', encoding="utf-8")
+        self.assertIn("ROTATION_STATUS=OK compactions=0", self._run("rotation-status", "--transcript", str(tfile)).stdout)
+
+        tfile.write_text(
+            '{"type":"USER","text":"hi"}\n{"type":"COMPACTION","created_at":"2026-12-22T01:00:00Z"}\n',
+            encoding="utf-8",
+        )
+        self.assertIn("ROTATION_STATUS=ROTATE_SOON compactions=1", self._run("rotation-status", "--transcript", str(tfile)).stdout)
+
+        tfile.write_text(
+            '{"type":"COMPACTION","created_at":"2026-12-22T01:00:00Z"}\n'
+            '{"type":"ASSISTANT","text":"Tool output quoting <CONTEXT_SUMMARY> inside code"}\n'
+            '{"type":"USER","text":"<CONTEXT_SUMMARY>..."}\n',
+            encoding="utf-8",
+        )
+        # Assistant/tool quoting <CONTEXT_SUMMARY> must NOT inflate compactions beyond 2!
+        self.assertIn("ROTATION_STATUS=ROTATE_NOW compactions=2", self._run("rotation-status", "--transcript", str(tfile)).stdout)
+
+        # 2. checkpoint-check --rotate passes cleanly on fresh init (includes ## 6. In-Flight & Re-arm)
+        self.assertEqual(self._run("init", "--project", "demo").returncode, 0)
+        r_rot_ok = self._run("checkpoint-check", "--rotate")
+        self.assertEqual(r_rot_ok.returncode, 0, r_rot_ok.stdout + r_rot_ok.stderr)
+        self.assertIn("CHECKPOINT_OK", r_rot_ok.stdout)
+
+        # 3. Stale unlocked watch.lock passes; live flock-held .runtime/*/watch.lock FAILS and prints in DRIFT_ITEMS!
+        rt_lane = self.repo / ".runtime" / "lane-x"
+        rt_lane.mkdir(parents=True)
+        rt_lock = rt_lane / "watch.lock"
+        rt_lock.write_text("pid=999999 started=1\n", encoding="utf-8")
+        self.assertEqual(self._run("checkpoint-check", "--rotate").returncode, 0)
+
+        with open(rt_lock, "r+", encoding="utf-8") as lf:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            r_wl = self._run("checkpoint-check", "--rotate")
+            self.assertNotEqual(r_wl.returncode, 0)
+            self.assertIn("LEDGER_STATUS=DRIFT", r_wl.stdout)
+            self.assertIn("DRIFT_ITEMS:", r_wl.stdout)
+            self.assertIn("WATCHER_STILL_RUNNING", r_wl.stdout)
+            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
+        # 4. Real live review_runner.py process holding active-reviews/*.lock FAILS --rotate!
+        runner_sh = SKILL_DIR / "scripts" / "run-readonly-review.sh"
+        slow_stub = self.tmp / "slow_review_stub.py"
+        slow_stub.write_text(
+            '#!/usr/bin/env python3\nimport json, time\ntime.sleep(3)\nprint(json.dumps({"result": "VERDICT: PASS\\nDone."}))\n',
+            encoding="utf-8",
+        )
+        slow_stub.chmod(slow_stub.stat().st_mode | stat.S_IXUSR)
+        rev_prompt = self.tmp / "rev_p.md"
+        rev_prompt.write_text("Review\n", encoding="utf-8")
+        rev_out = self.tmp / "rev_out.md"
+        p_rev = subprocess.Popen(
+            [
+                str(runner_sh), "--vendor", "claude", "--model", "claude-fable-5-2",
+                "--cwd", str(self.repo), "--prompt", str(rev_prompt), "--out", str(rev_out),
+                "--cli-bin", str(slow_stub),
+            ],
+            env=self._clean_env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            ar_dir = self.repo / ".git" / "conductor" / "active-reviews"
+            dl_ar = time.monotonic() + 5.0
+            while time.monotonic() < dl_ar and not list(ar_dir.glob("*.lock")):
+                time.sleep(0.05)
+            self.assertTrue(list(ar_dir.glob("*.lock")), "active-reviews lock not created by live review_runner")
+            r_ar = self._run("checkpoint-check", "--rotate")
+            self.assertNotEqual(r_ar.returncode, 0)
+            self.assertIn("ACTIVE_REVIEW_RUNNING", r_ar.stdout)
+        finally:
+            p_rev.wait(timeout=10)
+            if p_rev.stdout:
+                p_rev.stdout.close()
+            if p_rev.stderr:
+                p_rev.stderr.close()
+        # Once review finishes, lock is cleaned up and --rotate passes again
+        self.assertEqual(self._run("checkpoint-check", "--rotate").returncode, 0)
+
+        # 4b. Active merge.lock FAILS --rotate with MERGE_IN_PROGRESS!
+        merge_lock = self.repo / ".git" / "conductor" / "merge.lock"
+        merge_lock.parent.mkdir(parents=True, exist_ok=True)
+        with open(merge_lock, "w+", encoding="utf-8") as mlf:
+            fcntl.flock(mlf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            r_ml = self._run("checkpoint-check", "--rotate")
+            self.assertNotEqual(r_ml.returncode, 0)
+            self.assertIn("MERGE_IN_PROGRESS", r_ml.stdout)
+            fcntl.flock(mlf.fileno(), fcntl.LOCK_UN)
+
+        # 5. Missing ## 6. In-Flight section FAILS --rotate and prints in DRIFT_ITEMS!
+        ledger_path = Path(self._run("path").stdout.strip())
+        orig_ledger = ledger_path.read_text(encoding="utf-8")
+        ledger_path.write_text(orig_ledger.split("## 6. In-Flight")[0], encoding="utf-8")
+        r_no6 = self._run("checkpoint-check", "--rotate")
+        self.assertNotEqual(r_no6.returncode, 0)
+        self.assertIn("MISSING_INFLIGHT_SECTION", r_no6.stdout)
+        ledger_path.write_text(orig_ledger, encoding="utf-8")
+
+        # 6. CONDUCTOR_EPOCH split-brain fencing: stale epoch, Gen-0 empty epoch, matching/unrelated scope, leaf exemption
+        cfg_p = self.repo / ".git" / "conductor" / "config.json"
+        cfg_p.write_text(json.dumps({"protocol_version": 2, "project_slug": "demo", "coordinator_epoch": 2}) + "\n", encoding="utf-8")
+        repo_scope = cl.repo_epoch_scope(cfg_p)
+        for subcmd in ("audit", "checkpoint-check", "status", "init"):
+            r_stale = self._run(subcmd, env_extra={"CONDUCTOR_EPOCH": "1", "CONDUCTOR_EPOCH_SCOPE": repo_scope})
+            self.assertEqual(r_stale.returncode, 77, f"{subcmd} stale epoch got {r_stale.returncode}: {r_stale.stderr}")
+            self.assertIn("stale CONDUCTOR_EPOCH", r_stale.stderr)
+            # Gen-0 unset CONDUCTOR_EPOCH on rotated repo MUST also be fenced (rc=77) with adopt hint!
+            r_gen0 = self._run(subcmd)
+            self.assertEqual(r_gen0.returncode, 77, f"{subcmd} gen-0 empty epoch must exit 77, got {r_gen0.returncode}")
+            self.assertIn("export CONDUCTOR_EPOCH=2", r_gen0.stderr)
+        # Matching epoch + scope passes; unrelated repo scope passes; leaf depth=1 retains read-only audit!
+        self.assertEqual(self._run("audit", env_extra={"CONDUCTOR_EPOCH": "2", "CONDUCTOR_EPOCH_SCOPE": repo_scope}).returncode, 0)
+        self.assertEqual(self._run("audit", env_extra={"CONDUCTOR_EPOCH": "1", "CONDUCTOR_EPOCH_SCOPE": "0000000000000000"}).returncode, 0)
+        self.assertEqual(self._run("audit", env_extra={"ORCHESTRATOR_DEPTH": "1"}).returncode, 0)
+
+        # 7. Optional RSI_STATUS=DUE surfacing & crash isolation on malformed RSI JSON under isolated CONDUCTOR_RSI_HOME
+        rsi_dir = self.tmp / "fake_rsi"
+        rsi_dir.mkdir()
+        (rsi_dir / "registry.json").write_text(
+            json.dumps({"projects": {"demo": {"path": str(self.repo.resolve())}}}), encoding="utf-8"
+        )
+        rsi_py = rsi_dir / "rsi.py"
+        rsi_py.write_text(
+            'import json; print(json.dumps({"should_run": True, "reason": "anomaly_interrupt", "per_project_slices": {"demo": 9}, "anomalies": ["demo:serial_gate_burst=3in30m"]}))\n',
+            encoding="utf-8",
+        )
+        rsi_py.chmod(rsi_py.stat().st_mode | stat.S_IXUSR)
+        r_rsi = self._run("audit", env_extra={"CONDUCTOR_EPOCH": "2", "CONDUCTOR_RSI_HOME": str(rsi_dir)})
+        self.assertEqual(r_rsi.returncode, 0, r_rsi.stderr)
+        self.assertIn("RSI_STATUS=DUE reason=anomaly_interrupt", r_rsi.stdout)
+        self.assertIn("demo:serial_gate_burst=3in30m", r_rsi.stdout)
+
+        # Malformed/non-dict/non-string RSI outputs MUST NOT crash audit!
+        for bad_payload in ("[]", "null", '{"should_run": true, "anomalies": [123, "bad\\nline"]}'):
+            rsi_py.write_text(f"print({bad_payload!r})\n", encoding="utf-8")
+            r_bad_rsi = self._run("audit", env_extra={"CONDUCTOR_EPOCH": "2", "CONDUCTOR_RSI_HOME": str(rsi_dir)})
+            self.assertEqual(r_bad_rsi.returncode, 0, f"RSI crash on {bad_payload}: {r_bad_rsi.stderr}")
+            self.assertIn("LEDGER_STATUS=OK", r_bad_rsi.stdout)
 
 
 if __name__ == "__main__":

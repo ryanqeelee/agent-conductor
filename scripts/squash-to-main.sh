@@ -107,6 +107,7 @@ fi
 
 umask 077
 mkdir -p "$common_dir/conductor"
+python3 -I -B "$SCRIPT_DIR/conductor_lib.py" check-epoch "$common_dir/conductor/config.json" || exit $?
 merge_lock="$common_dir/conductor/merge.lock"
 
 # Fail-closed, un-bypassable, cancellation-safe repo-wide merge lock via inherited fcntl.flock FD.
@@ -215,6 +216,10 @@ env.pop("CONDUCTOR_MERGE_LOCK_HELD", None)
 os.execve("/bin/bash", ["/bin/bash", *child_cmd], env)
 PY
 fi
+
+# Revalidate epoch under config.lock AFTER holding merge.lock so rotation cannot race past merge admission
+# (rotate-coordinator probes merge.lock non-blockingly under config.lock -> zero deadlock, zero TOCTOU race).
+python3 -I -B "$SCRIPT_DIR/conductor_lib.py" check-epoch-locked "$common_dir/conductor/config.json" || exit $?
 
 # 1. Exact branch and clean working tree checks on target main checkout.
 cur_ref="$(git symbolic-ref -q HEAD || true)"

@@ -12,6 +12,7 @@ and same-filesystem atomic report-before-metadata publication.
 from __future__ import annotations
 
 import argparse
+import fcntl
 import hashlib
 import json
 import os
@@ -189,6 +190,14 @@ def build_env(args: argparse.Namespace, run_id: str, coordinator: str) -> dict[s
             env.pop(var, None)
 
     merge_no_proxy(env)
+    for coord_var in (
+        "CONDUCTOR_EPOCH",
+        "CONDUCTOR_EPOCH_SCOPE",
+        "ANTIGRAVITY_CSRF_TOKEN",
+        "ANTIGRAVITY_LS_ADDRESS",
+        "ANTIGRAVITY_CONVERSATION_ID",
+    ):
+        env.pop(coord_var, None)
     env["ORCHESTRATOR_DEPTH"] = "1"
     env["ORCHESTRATOR_PARENT"] = args.parent or env.get("ORCHESTRATOR_PARENT", "") or f"pid-{os.getppid()}"
     env["CONDUCTOR_RUN_ID"] = run_id
@@ -262,27 +271,44 @@ def git_snapshot(workdir: Path) -> tuple[bool, str]:
     repo_root = Path(root_res.stdout.strip()).resolve()
 
     head = subprocess.run(
-        ["git", "-C", str(workdir), "rev-parse", "--verify", "HEAD"],
+        ["git", "--no-optional-locks", "-C", str(repo_root), "rev-parse", "--verify", "HEAD"],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
+        env=git_env,
     )
     if head.returncode != 0:
         raise RuntimeError(f"git rev-parse HEAD failed: {head.stderr.strip()}")
 
-    index_tree = subprocess.run(
-        ["git", "-C", str(workdir), "write-tree"],
+    # Read full-repo index strictly read-only from repo_root without taking .git/index.lock
+    # or writing tree objects, so concurrent council reviewers never collide on index.lock
+    # and subdirectory --cwd runs still cover staged mutations anywhere in the repository.
+    index_ls = subprocess.run(
+        ["git", "--no-optional-locks", "-C", str(repo_root), "ls-files", "--stage", "-z"],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        text=True,
+        env=git_env,
     )
-    if index_tree.returncode != 0:
-        raise RuntimeError(f"git write-tree failed: {index_tree.stderr.strip()}")
+    if index_ls.returncode != 0:
+        raise RuntimeError(f"git ls-files --stage failed: {index_ls.stderr.decode('utf-8', errors='replace').strip()}")
+    index_digest = hashlib.sha256(index_ls.stdout).hexdigest()
 
     st = subprocess.run(
-        ["git", "-C", str(workdir), "-c", "core.quotePath=false", "status", "--porcelain=v1", "-z", "--untracked-files=all"],
+        [
+            "git",
+            "--no-optional-locks",
+            "-C",
+            str(repo_root),
+            "-c",
+            "core.quotePath=false",
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+        ],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
+        env=git_env,
     )
     if st.returncode != 0:
         raise RuntimeError(f"git status failed: {st.stderr.decode('utf-8', errors='replace').strip()}")
@@ -305,7 +331,7 @@ def git_snapshot(workdir: Path) -> tuple[bool, str]:
         entries.append(f"{code}|{rel}|{fp}")
 
     entries.sort()
-    snap = f"HEAD={head.stdout.strip()}\nINDEX={index_tree.stdout.strip()}\n" + "\n".join(entries)
+    snap = f"HEAD={head.stdout.strip()}\nINDEX={index_digest}\n" + "\n".join(entries)
     return True, snap
 
 
@@ -328,6 +354,10 @@ def build_prompt_payload(
         header_lines.append(
             "Mandatory Architecture Veto (BLOCK-eligible): Explicitly verify (1) this change advances/closes the target architecture rather than layering local case-by-case patches onto an overloaded seam, and (2) during active development without external compatibility contracts, it does not add or expand unnecessary dual-track/legacy fallback glue instead of migrating cleanly and deleting superseded code."
         )
+    if args.vendor == "agy":
+        header_lines.append(
+            "Tool constraint: Shell/command execution (`run_command`) is disabled in read-only headless mode and calling it aborts the turn with empty output. Use ONLY `read_file` to inspect files; NEVER call `run_command`, `write_file`, or `edit_file`."
+        )
     if diff_file is not None:
         header_lines.append(f"Pre-generated git diff context pack is available at: {diff_file}")
     return "\n".join(header_lines) + "\n\n" + body
@@ -340,6 +370,7 @@ def build_vendor_cmd(
     schema_path: Path | None,
     is_git_repo: bool,
     extra_read_dirs: list[Path],
+    payload: str = "",
 ) -> list[str]:
     if args.vendor == "claude":
         cmd = [
@@ -440,7 +471,6 @@ def build_vendor_cmd(
         )
         cmd = [
             cli_bin,
-            "-p",
             "--model", args.model,
             "--effort", args.effort,
             "--mode", "plan",
@@ -455,6 +485,8 @@ def build_vendor_cmd(
             cmd.extend(["--json-schema", str(schema_path)])
         for d in extra_read_dirs:
             cmd.extend(["--add-dir", str(d)])
+        # agy requires a prompt argument attached to -p (not stdin).
+        cmd.append(f"-p={payload}")
         return cmd
 
     raise ValueError(f"unsupported vendor: {args.vendor}")
@@ -740,6 +772,13 @@ def main() -> int:
         sys.stderr.write(f"ERROR: --cwd is not an existing directory: {workdir}\n")
         return 2
 
+    common_dir_for_epoch = cl.resolve_git_common_dir(workdir)
+    if common_dir_for_epoch is not None:
+        ok_ep, err_ep = cl.check_epoch_fence(common_dir_for_epoch / "conductor" / "config.json")
+        if not ok_ep:
+            sys.stderr.write(err_ep + "\n")
+            return 77
+
     prompt_path = Path(args.prompt).expanduser()
     prompt_path = (caller_cwd / prompt_path).resolve() if not prompt_path.is_absolute() else prompt_path.resolve()
     if not prompt_path.is_file():
@@ -761,8 +800,9 @@ def main() -> int:
     err_path = Path(f"{out_path}.err")
     meta_path = Path(f"{out_path}.meta.json")
     diff_out_path = Path(f"{out_path}.diff")
-    # Track ALL derived artifacts unconditionally (including .diff) so input collisions & stale sidecars never slip through.
-    artifact_paths = [out_path, meta_path, err_path, diff_out_path]
+    raw_path = Path(f"{out_path}.raw.md")
+    # Track ALL derived artifacts unconditionally (including .diff & .raw.md) so input collisions & stale sidecars never slip through.
+    artifact_paths = [out_path, meta_path, err_path, diff_out_path, raw_path]
     input_paths: list[tuple[str, Path]] = [("--prompt", prompt_path)]
     if schema_path is not None:
         input_paths.append(("--schema", schema_path))
@@ -813,6 +853,8 @@ def main() -> int:
     tmpdir = Path(tempfile.mkdtemp(prefix=f"conductor-{run_id}-"))
     os.chmod(tmpdir, 0o700)
     codex_out = tmpdir / "codex_last.txt"
+    active_lock_path: Path | None = None
+    active_lock_fh: Any = None
     proc: subprocess.Popen[bytes] | None = None
     pgid: int | None = None
     canceled_sig: list[int] = []
@@ -828,6 +870,45 @@ def main() -> int:
     signal.signal(signal.SIGHUP, handle_sig)
 
     try:
+        if common_dir_for_epoch is not None:
+            ar_dir = common_dir_for_epoch / "conductor" / "active-reviews"
+            ar_dir.mkdir(parents=True, exist_ok=True)
+            try:
+                os.chmod(ar_dir, 0o700)
+            except OSError:
+                pass
+            cfg_for_epoch = common_dir_for_epoch / "conductor" / "config.json"
+            # Serialize epoch validation, lock-file creation + flock acquisition, AND stale-lock
+            # pruning inside config.lock so:
+            # 1) concurrent runners can NEVER unlink a sibling's newly created lock before flock;
+            # 2) rotate-coordinator (which probes active-reviews/*.lock with LOCK_EX|LOCK_NB inside
+            #    config.lock) can NEVER race past review admission or deadlock.
+            with cl.with_config_lock(cfg_for_epoch):
+                ok_ep2, err_ep2 = cl.check_epoch_fence(cfg_for_epoch)
+                if not ok_ep2:
+                    sys.stderr.write(err_ep2 + "\n")
+                    return 77
+                active_lock_path = ar_dir / f"{run_id}.lock"
+                fd_ar = os.open(str(active_lock_path), os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o600)
+                active_lock_fh = os.fdopen(fd_ar, "r+", encoding="utf-8")
+                fcntl.flock(active_lock_fh.fileno(), fcntl.LOCK_EX)
+                active_lock_fh.write(f"pid={os.getpid()} vendor={args.vendor} role={args.role} out={out_path}\n")
+                active_lock_fh.flush()
+                for stale_lock in ar_dir.glob("*.lock"):
+                    if stale_lock == active_lock_path:
+                        continue
+                    try:
+                        with open(stale_lock, "r+", encoding="utf-8") as sf:
+                            try:
+                                fcntl.flock(sf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                            except BlockingIOError:
+                                continue
+                            try:
+                                stale_lock.unlink(missing_ok=True)
+                            finally:
+                                fcntl.flock(sf.fileno(), fcntl.LOCK_UN)
+                    except OSError:
+                        pass
         extra_read_dirs: list[Path] = []
         for raw_dir in args.add_dir:
             ad = Path(raw_dir).expanduser()
@@ -871,8 +952,20 @@ def main() -> int:
 
         try:
             payload = build_prompt_payload(args, prompt_path, diff_file_for_agent, coordinator)
+            agy_payload = payload
+            if args.vendor == "agy" and len(payload.encode("utf-8")) > 96_000:
+                # Guard against Linux MAX_ARG_STRLEN (128 KiB per argv element) on oversized agy prompts.
+                prompt_dir = tmpdir / "prompt_pack"
+                prompt_dir.mkdir(mode=0o700, exist_ok=True)
+                prompt_spill = prompt_dir / "prompt.md"
+                prompt_spill.write_text(payload, encoding="utf-8")
+                extra_read_dirs.append(prompt_dir)
+                agy_payload = (
+                    "Tool constraint: Use ONLY `read_file` (NEVER `run_command`, `write_file`, or `edit_file`). "
+                    f"Read and follow the complete review instructions in {prompt_spill}"
+                )
             env = build_env(args, run_id, coordinator)
-            cmd = build_vendor_cmd(args, cli_bin, codex_out, schema_path, is_git_repo, extra_read_dirs)
+            cmd = build_vendor_cmd(args, cli_bin, codex_out, schema_path, is_git_repo, extra_read_dirs, agy_payload)
         except ValueError as exc:
             sys.stderr.write(f"ERROR: {exc}\n")
             return 2
@@ -924,7 +1017,8 @@ def main() -> int:
                 execution_status = "CANCELED"
                 err_reason = f"signal_{canceled_sig[0]}"
             else:
-                stdout_bytes, stderr_bytes = proc.communicate(input=payload.encode("utf-8"), timeout=args.timeout)
+                stdin_data = b"" if args.vendor == "agy" else payload.encode("utf-8")
+                stdout_bytes, stderr_bytes = proc.communicate(input=stdin_data, timeout=args.timeout)
                 rc = proc.returncode if proc.returncode is not None else 1
                 if canceled_sig:
                     execution_status = "CANCELED"
@@ -982,13 +1076,17 @@ def main() -> int:
             atomic_write_bytes(err_path, stdout_bytes)
 
         verdict = extract_verdict(final_text, role=args.role) if execution_status == "SUCCESS" else "INCOMPLETE"
+        wrote_raw = False
         if execution_status == "SUCCESS" and args.role in ("reviewer", "council") and verdict == "INCOMPLETE":
             # Malformed/missing/conflicting verdict must NEVER report execution_status=SUCCESS or pass council quorum.
             execution_status = "ERROR"
             err_reason = "malformed_or_missing_verdict"
             rc = 65
-            if final_text and not stderr_bytes:
-                atomic_write_text(err_path, final_text)
+            if final_text:
+                atomic_write_text(raw_path, final_text if final_text.endswith("\n") else (final_text + "\n"))
+                wrote_raw = True
+                if not stderr_bytes:
+                    atomic_write_text(err_path, final_text)
         dur = round(time.monotonic() - t0, 2)
 
         meta: dict[str, Any] = {
@@ -1006,6 +1104,7 @@ def main() -> int:
             "error_reason": err_reason,
             "out_file": str(out_path),
             "err_file": str(err_path),
+            **({"raw_file": str(raw_path)} if wrote_raw else {}),
             **vendor_meta,
         }
 
@@ -1035,6 +1134,16 @@ def main() -> int:
         return 0
     finally:
         kill_process_group(pgid, proc)
+        if active_lock_fh is not None:
+            try:
+                if active_lock_path is not None:
+                    active_lock_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            try:
+                active_lock_fh.close()
+            except OSError:
+                pass
         shutil.rmtree(tmpdir, ignore_errors=True)
 
 

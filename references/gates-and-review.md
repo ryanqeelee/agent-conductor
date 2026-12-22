@@ -21,8 +21,12 @@ Companion skills: **`code-review`** (two-axis Standards + Spec audit), **`tdd`**
 - **Rule**: Author vendor ≠ Reviewer vendor. Never self-review on the same vendor, and never substitute a vendor's internal verifier (e.g., `/boost` self-check) for an independent cross-vendor review.
 - **Single-vendor CLI pairing**: `scripts/review_runner.py` enforces matching CLI and model families on both `--model` and `--fallback-model` (`claude`=Claude, `codex`=GPT, `agy`=Gemini).
 - **Execution vs. verdict**: Separate `execution_status` (`SUCCESS | TIMEOUT | CANCELED | READONLY_VIOLATION | ERROR`) from `review_verdict` (`PASS | PASS_WITH_MINOR | BLOCK | INCOMPLETE`). A `BLOCK` is a successful completed review; `TIMEOUT`, empty output, `READONLY_VIOLATION`, or malformed output is `INCOMPLETE` and can NEVER authorize landing.
-- **Anti-patch & zero-dual-track veto**: Every cross-vendor review MUST explicitly check two `BLOCK`-level architecture invariants in addition to local correctness: (1) **Target-architecture vs. patch sprawl** — is the change advancing/closing the agreed target architecture, or layering local case-by-case patches onto an overloaded seam? (2) **Zero unnecessary compatibility / dual-track drift** — during active development without external compat contracts, is the change introducing or preserving `if new ... else legacy ...` dual-track branches or transition handoff glue instead of migrating cleanly and physically deleting the superseded path?
-- **Evidence bar for `BLOCK`**: Every `BLOCK` finding MUST cite exact `file:line`, trigger condition, concrete impact, and minimal fix. Unverifiable claims against primary source are downgraded by the coordinator rather than entering blind ping-pong loops.
+- **Anti-patch, superior-architecture & lean veto**: Every non-trivial cross-vendor review MUST check four high-leverage bars in addition to local correctness (skip heavy checks on trivial copy/typo edits so iteration stays fast):
+  1. **Target-architecture & superior-alternative check**: Is the change advancing the agreed target architecture instead of layering case-by-case patches onto an overloaded seam, and is there a simpler or structurally cleaner higher-level design that eliminates the entire class of issue? (If the current design is already optimal, state why in one sentence.)
+  2. **Zero unnecessary compatibility / dual-track drift**: During active development without external compat contracts, reject `if new ... else legacy ...` dual-track branches or transition glue in favor of clean migration and physical deletion of the superseded path.
+  3. **Callers, boundaries & concrete proof**: Read callers of modified functions before judging (catch fixes in one caller that leave the shared function or sibling callers broken), and verify limit/threshold behavior just below, at, and just above boundaries. Every `BLOCK` finding MUST cite exact `file:line`, concrete trigger case, impact if skipped, and minimal fix — no style nitpicks or vague worries.
+  4. **Lean & scale discipline**: Flag dead code, reinvented repo/stdlib helpers, single-implementation pass-through abstractions, N+1 queries, O(n²) scans on large input, unbounded memory growth, or functions mixing unrelated jobs (split by responsibility, never by line count). Reserve whole-repo architecture/debt audits for milestone checkpoints so per-change reviews stay fast.
+- **Unverifiable claims**: Claims unverifiable against primary source are downgraded by the coordinator rather than entering blind ping-pong loops.
 - **`PASS_WITH_MINOR`**: Only genuinely non-blocking polish items; never use it to waive explicit acceptance requirements.
 
 ### Incremental Review Invalidation Matrix
@@ -49,10 +53,18 @@ Never accept a worker's summary at face value — especially across models. Befo
    - Clean worktree (`git status --porcelain=v1 --untracked-files=all`, checking exit code) and worktree `HEAD == SRC`.
    - Every changed file (`--no-renames -z`) strictly inside assigned component-aware ownership globs.
    - Zero deleted or renamed-away test files (`--no-renames --diff-filter=D`).
-   - Added-line scan for test weakening (`.skip(`, `.only(`, `t.Skip(`, `xfail`, `@Ignore`, `#[ignore]`, `--no-verify`, `eslint-disable`).
+   - Hard fail on production (non-test) files adding test-environment branches (`flag.Lookup("test.v")`, `testing.Testing()`, `VITEST`, `import.meta.vitest`, `PYTEST_CURRENT_TEST`, `NODE_ENV == 'test'`; pass `--allow-test-branch` only with explicit approval).
+   - Added-line scan for test weakening (`.skip(`, `.only(`, `t.Skip(`, `xfail`, `@Ignore`, `#[ignore]`, `--no-verify`, `eslint-disable`) plus compact `TEST_DELTA_MANIFEST` (`+add/-del del_assert=N`) surfacing deleted test assertion lines for direct coordinator inspection.
    - Non-tracked Git hook hygiene (`core.hooksPath` and active executable files in effective hooks directory).
 3. Read the full diff on business logic, thresholds, parameters, error handling, and tests: verify constraints and assertions were preserved, not silently weakened, stubbed, or hidden behind broadened catches or snapshot rewrites.
 4. For bug fixes, require **red-before-green evidence** (original failure reproduced, fix applied, test green).
+
+### Impact-Scoped, Fail-Fast Verification & Merge-Train Batching
+
+Maximize iteration speed **without** lowering the quality floor:
+- **Minimal blast-radius scoping**: Decouple independent build/test domains (e.g., pure frontend vs. backend fingerprints/caches) so an edit in one domain runs only that domain's full tests plus cross-domain boundary checks — never busting unrelated backend caches or running 5–15 minute backend suites for UI-only changes.
+- **Fail-fast early abort**: Default shard/suite runners to fail-fast so the first red test cancels sibling shards immediately and surfaces the failure in seconds rather than burning minutes completing unaffected shards.
+- **Batch merge-train verification**: When ≥2 independently reviewed branches are ready to land on the same `main`, combine them onto an integration commit and run the milestone gate **once** for the combined tree (falling back to individual bisect only if the combined gate fails), then land cleanly — cutting $N$ serial milestone gates down to $1$.
 
 ## 4. UI Write-Path Acceptance Gate
 

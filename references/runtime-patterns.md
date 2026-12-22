@@ -31,6 +31,7 @@ Load this reference when managing sessions, performing protocol cutovers, tuning
     "project_slug": "demo",
     "coordinator_session": "conductor-demo",
     "coordinator_vendor": "agy",
+    "coordinator_epoch": 0,
     "heavy_lock_cmd": "tools/heavy.sh",
     "specialists": ["claude-demo-eval"]
   }
@@ -134,8 +135,13 @@ Long coordinator sessions fail via **Context Rot** and **lossy auto-compaction**
 4. **Attention recitation & planned checkpoints**: Run `state-ledger.sh recite` at phase switches. Before planned `/compact` or coordinator handoff, flush `state.md` and pass `state-ledger.sh checkpoint-check`.
 5. **Zero-trust-summary recovery order (post-compaction, sleep, or crash)**:
    - Run `scripts/state-ledger.sh audit --repo .` and `scripts/state-ledger.sh recite --repo .` (plus `status` if checking live panes).
-   - Reconcile any `MAIN_DRIFT`, `UNTRACKED_WORKTREE`, `OVER_BUDGET`, or `DUAL_HEAVY_LOGS` flags against primary state.
+   - Reconcile any `MAIN_DRIFT`, `UNTRACKED_WORKTREE`, `OVER_BUDGET`, `DUAL_HEAVY_LOGS`, or optional `RSI_STATUS=DUE` waste flags against primary state.
    - Verify active worker sessions/PIDs before taking action; never squash a tree already present in `main` (`Squashed-From: <SRC>`).
+6. **Lossless coordinator rotation (split-brain fenced, zero dropped wakeups)**:
+   - Check `scripts/state-ledger.sh rotation-status --repo .` (`OK` at 0 compactions, `ROTATE_SOON` at 1, `ROTATE_NOW` at ≥2).
+   - Never rotate mid-landing or while a short review/gate is non-terminal; wait for a clean checkpoint boundary.
+   - Flush `state.md` including `## 6. In-Flight & Re-arm` (all running workers, branches, and watcher re-arm command).
+   - Run `scripts/tmux-lane.sh rotate-coordinator --repo . --vendor agy --model <id> [--effort <lvl>] [--dangerously-skip-permissions]` (pass `--model` explicitly for built-in `agy` launches; pass `--dangerously-skip-permissions` only when explicitly authorized; use `--exec-cmd` for non-`agy` CLIs or custom harnesses; `--drill` requires both an explicit non-coordinator/non-worker `--target-session <scratch>` and an inert `--exec-cmd`, and never exports live `CONDUCTOR_EPOCH`). It stops active watchers cleanly via `watch-lanes.py --stop`, passes fail-closed `state-ledger.sh checkpoint-check --rotate`, serializes epoch revalidation + active-review/merge lock probing + atomic `coordinator_epoch` increment under `config.lock` (fencing stale coordinators — including gen-0 shells with unset `CONDUCTOR_EPOCH` once `coordinator_epoch > 0` — with `rc=77`, scoped by `CONDUCTOR_EPOCH_SCOPE = sha256(realpath(<git-common-dir>))[:16]`; moving the repository directory changes the scope hash; a fresh human shell adopts with the printed `export CONDUCTOR_EPOCH=<N> CONDUCTOR_EPOCH_SCOPE=<hash>` command), pins the exact coordinator pane ID (`%N`) and absolute `python3`/`tmux` paths, and respawns that exact pane via `tmux run-shell -b` using a `0600` private payload file inside `<git-common-dir>/conductor/` (zero secrets in `argv`, automatic compare-and-swap rollback on pre-respawn exceptions or respawn failure). Workers in sibling tmux panes continue running undisturbed.
 
 ## 6. Clean-on-Complete Hygiene (Owned Resources Only)
 

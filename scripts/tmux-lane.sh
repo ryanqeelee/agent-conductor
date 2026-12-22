@@ -11,13 +11,17 @@
 #   send   --session <name> (--text <msg> | --file <path>) [--repo <dir>] [--clear] [--allow-unknown]
 #   peek   --session <name> [--lines <N>]
 #   answer --session <name> --choice <N|y|n> [--vendor <auto|codex|claude>] [--repo <dir>]
-#   list   [--repo <dir>] [--slug <slug>] [--workers-only]
-#   kill   --session <name> [--repo <dir>]
+#   list               [--repo <dir>] [--slug <slug>] [--workers-only]
+#   kill               --session <name> [--repo <dir>]
+#   rotate-coordinator [--repo <dir>] [--vendor <agy|claude|codex>] [--model <id>] [--effort <lvl>]
+#                      [--mode <mode>] [--dangerously-skip-permissions] [--exec-cmd <cmd>]
+#                      [--bootstrap <text>] [--target-session <name>] [--drill]
 
 set -euo pipefail
 
 SCRIPT_DIR="$(cd -P -- "$(dirname -- "$0")" && pwd -P)"
 WATCH_PY="$SCRIPT_DIR/watch-lanes.py"
+STATE_SH="$SCRIPT_DIR/state-ledger.sh"
 
 die() { echo "ERROR: $*" >&2; exit 2; }
 
@@ -29,6 +33,13 @@ check_recursion_depth() {
       exit 77
       ;;
   esac
+}
+
+check_epoch_fence() {
+  local repo="${1:-.}"
+  local cfg
+  cfg="$(resolve_config_path "$repo")"
+  python3 -I -B "$SCRIPT_DIR/conductor_lib.py" check-epoch "$cfg" || exit $?
 }
 
 require_tmux() {
@@ -212,6 +223,7 @@ cmd_slug() {
   if [[ "$set_flag" -eq 1 ]]; then
     [[ -n "$set_val" ]] || die "--set requires a non-empty slug"
     check_recursion_depth
+    check_epoch_fence "$repo"
     local clean
     clean="$(sanitize_slug "$set_val")"
     python3 -I -B - "$SCRIPT_DIR" "$cfg" "$clean" "$default_slug" <<'PY'
@@ -223,16 +235,22 @@ import conductor_lib as cl
 p = Path(sys.argv[2])
 slug = sys.argv[3]
 default_slug = sys.argv[4]
+
+def _upd(data, _existed):
+    old_slug = data["project_slug"]
+    data["project_slug"] = slug
+    if not data["coordinator_session"] or data["coordinator_session"] == f"conductor-{old_slug}":
+        data["coordinator_session"] = f"conductor-{slug}"
+    return True, None
+
 try:
-    data = cl.load_config(p, default_slug=default_slug, strict=True)
+    cl.locked_config_update(p, _upd, default_slug=default_slug, require_epoch=True)
+except PermissionError as exc:
+    sys.stderr.write(str(exc) + "\n")
+    sys.exit(77)
 except ValueError as exc:
     sys.stderr.write(f"ERROR: {exc}\n")
     sys.exit(2)
-old_slug = data["project_slug"]
-data["project_slug"] = slug
-if not data["coordinator_session"] or data["coordinator_session"] == f"conductor-{old_slug}":
-    data["coordinator_session"] = f"conductor-{slug}"
-cl.save_config(p, data)
 print(f"SLUG_SAVED slug={slug} config={p}")
 PY
     return 0
@@ -299,6 +317,7 @@ cmd_config() {
 
   if [[ "$mutating" -eq 1 ]]; then
     check_recursion_depth
+    check_epoch_fence "$repo"
     local clean_slug=""
     if [[ "$set_slug_flag" -eq 1 ]]; then
       clean_slug="$(sanitize_slug "$set_slug")"
@@ -325,33 +344,37 @@ import conductor_lib as cl
     proto_f, set_proto,
 ) = sys.argv[2:16]
 p = Path(cfg_s)
+
+def _upd(data, _existed):
+    old_slug = data["project_slug"] or default_slug
+    if slug_f == "1":
+        data["project_slug"] = clean_slug
+    elif not data["project_slug"]:
+        data["project_slug"] = default_slug
+
+    slug = data["project_slug"]
+    if proto_f == "1":
+        data["protocol_version"] = int(set_proto)
+    if coord_f == "1":
+        data["coordinator_session"] = cl.sanitize_single_line(set_coord)
+    elif not data["coordinator_session"] or data["coordinator_session"] == f"conductor-{old_slug}":
+        data["coordinator_session"] = f"conductor-{slug}"
+    if vendor_f == "1":
+        data["coordinator_vendor"] = set_vendor
+    if heavy_f == "1":
+        data["heavy_lock_cmd"] = cl.sanitize_single_line(set_heavy)
+    if specs_f == "1":
+        data["specialists"] = [cl.sanitize_single_line(s) for s in set_specs.split(",") if cl.sanitize_single_line(s)]
+    return True, None
+
 try:
-    data = cl.load_config(p, default_slug=default_slug, strict=True)
+    cl.locked_config_update(p, _upd, default_slug=default_slug, require_epoch=True)
+except PermissionError as exc:
+    sys.stderr.write(str(exc) + "\n")
+    sys.exit(77)
 except ValueError as exc:
     sys.stderr.write(f"ERROR: {exc}\n")
     sys.exit(2)
-
-old_slug = data["project_slug"] or default_slug
-if slug_f == "1":
-    data["project_slug"] = clean_slug
-elif not data["project_slug"]:
-    data["project_slug"] = default_slug
-
-slug = data["project_slug"]
-if proto_f == "1":
-    data["protocol_version"] = int(set_proto)
-if coord_f == "1":
-    data["coordinator_session"] = cl.sanitize_single_line(set_coord)
-elif not data["coordinator_session"] or data["coordinator_session"] == f"conductor-{old_slug}":
-    data["coordinator_session"] = f"conductor-{slug}"
-if vendor_f == "1":
-    data["coordinator_vendor"] = set_vendor
-if heavy_f == "1":
-    data["heavy_lock_cmd"] = cl.sanitize_single_line(set_heavy)
-if specs_f == "1":
-    data["specialists"] = [cl.sanitize_single_line(s) for s in set_specs.split(",") if cl.sanitize_single_line(s)]
-
-cl.save_config(p, data)
 print(f"CONFIG_SAVED config={p}")
 PY
     return 0
@@ -403,6 +426,7 @@ cmd_ensure() {
     conductor) die "ensure creates leaf workers only (--vendor must be agy|claude|codex); start coordinator session 'conductor-<slug>' directly in a human shell" ;;
     *) die "--vendor must be agy|claude|codex" ;;
   esac
+  check_epoch_fence "$repo"
 
   local resolved_slug configured_slug sess workdir coord_sess explicit_cwd=0
   configured_slug="$(get_slug_only "$repo" "")"
@@ -456,20 +480,30 @@ cmd_ensure() {
     run_id="${sess}-$(date -u +%Y%m%dT%H%M%S)-$$"
   fi
 
-  # Inject leaf guard environment AT process creation so the very first shell/CLI inherits it.
+  # Inject leaf guard environment AT process creation so the very first shell/CLI inherits it,
+  # and strip coordinator-only epoch/RPC credentials so leaves never inherit fencing or RPC secrets.
   if [[ -n "$start_cmd" ]]; then
     tmux new-session -d -s "$sess" -c "$workdir" -- \
-      env ORCHESTRATOR_DEPTH=1 CONDUCTOR_ROLE=worker CONDUCTOR_RUN_ID="$run_id" CONDUCTOR_COORDINATOR="$coord_sess" \
+      env -u CONDUCTOR_EPOCH -u CONDUCTOR_EPOCH_SCOPE -u ANTIGRAVITY_CSRF_TOKEN -u ANTIGRAVITY_LS_ADDRESS -u ANTIGRAVITY_CONVERSATION_ID \
+      ORCHESTRATOR_DEPTH=1 CONDUCTOR_ROLE=worker CONDUCTOR_RUN_ID="$run_id" CONDUCTOR_COORDINATOR="$coord_sess" \
       bash -lc "$start_cmd"
   else
     tmux new-session -d -s "$sess" -c "$workdir" -- \
-      env ORCHESTRATOR_DEPTH=1 CONDUCTOR_ROLE=worker CONDUCTOR_RUN_ID="$run_id" CONDUCTOR_COORDINATOR="$coord_sess" \
+      env -u CONDUCTOR_EPOCH -u CONDUCTOR_EPOCH_SCOPE -u ANTIGRAVITY_CSRF_TOKEN -u ANTIGRAVITY_LS_ADDRESS -u ANTIGRAVITY_CONVERSATION_ID \
+      ORCHESTRATOR_DEPTH=1 CONDUCTOR_ROLE=worker CONDUCTOR_RUN_ID="$run_id" CONDUCTOR_COORDINATOR="$coord_sess" \
       "${SHELL:-/bin/bash}"
   fi
   tmux set-environment -t "=$sess" ORCHESTRATOR_DEPTH 1
   tmux set-environment -t "=$sess" CONDUCTOR_ROLE worker
   tmux set-environment -t "=$sess" CONDUCTOR_RUN_ID "$run_id"
   tmux set-environment -t "=$sess" CONDUCTOR_COORDINATOR "$coord_sess"
+  # Mark coordinator-only vars for removal (`-r`, not `-u`) so subsequent windows/panes
+  # created in this worker session NEVER inherit them from the tmux server's global environment.
+  tmux set-environment -t "=$sess" -r CONDUCTOR_EPOCH 2>/dev/null || true
+  tmux set-environment -t "=$sess" -r CONDUCTOR_EPOCH_SCOPE 2>/dev/null || true
+  tmux set-environment -t "=$sess" -r ANTIGRAVITY_CSRF_TOKEN 2>/dev/null || true
+  tmux set-environment -t "=$sess" -r ANTIGRAVITY_LS_ADDRESS 2>/dev/null || true
+  tmux set-environment -t "=$sess" -r ANTIGRAVITY_CONVERSATION_ID 2>/dev/null || true
   echo "SESSION_CREATED session=$sess cwd=$workdir run_id=$run_id coordinator=$coord_sess"
 }
 
@@ -492,6 +526,7 @@ cmd_send() {
   if [[ -z "$text" && -z "$file" ]]; then
     die "either --text or --file is required"
   fi
+  check_epoch_fence "$repo"
   verify_worker_target "$sess" "$repo" "$allow_self"
 
   local pre_cap pre_cmd pre_cls pre_state pre_reason
@@ -574,6 +609,7 @@ cmd_answer() {
   done
   [[ -n "$sess" ]] || die "--session is required"
   [[ -n "$choice" ]] || die "--choice is required (positive option number e.g. 1/2, or y/n for generic [y/N])"
+  check_epoch_fence "$repo"
   verify_worker_target "$sess" "$repo" "$allow_self"
 
   local captured pane_cmd cls state reason det_vendor
@@ -792,13 +828,536 @@ cmd_kill() {
     esac
   done
   [[ -n "$sess" ]] || die "--session is required"
+  check_epoch_fence "$repo"
   verify_worker_target "$sess" "$repo" "$allow_self"
   tmux kill-session -t "=$sess"
   echo "KILLED session=$sess"
 }
 
+cmd_rotate_coordinator() {
+  check_recursion_depth
+  local repo="." vendor="" model="" effort="xhigh" bootstrap="" target_sess="" exec_cmd="" drill=0 cli_mode="auto" skip_perms=0
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --repo) [[ $# -ge 2 ]] || die "missing --repo value"; repo="$2"; shift 2 ;;
+      --vendor) [[ $# -ge 2 ]] || die "missing --vendor value"; vendor="$2"; shift 2 ;;
+      --model) [[ $# -ge 2 ]] || die "missing --model value"; model="$2"; shift 2 ;;
+      --effort) [[ $# -ge 2 ]] || die "missing --effort value"; effort="$2"; shift 2 ;;
+      --mode) [[ $# -ge 2 ]] || die "missing --mode value"; cli_mode="$2"; shift 2 ;;
+      --dangerously-skip-permissions) skip_perms=1; shift ;;
+      --exec-cmd) [[ $# -ge 2 ]] || die "missing --exec-cmd value"; exec_cmd="$2"; shift 2 ;;
+      --bootstrap) [[ $# -ge 2 ]] || die "missing --bootstrap value"; bootstrap="$2"; shift 2 ;;
+      --target-session) [[ $# -ge 2 ]] || die "missing --target-session value"; target_sess="$2"; shift 2 ;;
+      --drill) drill=1; shift ;;
+      *) die "unknown arg for rotate-coordinator: $1" ;;
+    esac
+  done
+  require_tmux
+  local python_bin tmux_bin
+  python_bin="$(command -v python3 || true)"
+  [[ -n "$python_bin" ]] || die "python3 not found on PATH"
+  tmux_bin="$(command -v tmux || true)"
+  [[ -n "$tmux_bin" ]] || die "tmux not found on PATH"
+
+  local main_root common_dir state_dir cfg default_slug coord_sess cfg_vendor cur_sess
+  main_root="$(resolve_main_root "$repo")"
+  common_dir="$(resolve_common_dir "$repo" || true)"
+  [[ -n "$common_dir" ]] || die "not inside a git repository: $repo"
+  state_dir="$common_dir/conductor"
+  mkdir -p "$state_dir"
+  chmod 700 "$state_dir" 2>/dev/null || true
+  cfg="$(resolve_config_path "$repo")"
+  default_slug="$(sanitize_slug "$(basename "$main_root")")"
+  coord_sess="$(get_configured_coordinator "$repo")"
+  cur_sess="$(current_tmux_session)"
+
+  # Always enforce split-brain epoch fence BEFORE drill or live rotation!
+  check_epoch_fence "$repo"
+
+  cfg_vendor="$("$python_bin" -I -B - "$SCRIPT_DIR" "$cfg" "$default_slug" <<'PY'
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import conductor_lib as cl
+try:
+    c = cl.load_config(Path(sys.argv[2]), default_slug=sys.argv[3], strict=True)
+except ValueError as exc:
+    sys.stderr.write(f"ERROR: {exc}\n")
+    sys.exit(2)
+print(c.get("coordinator_vendor") or "")
+PY
+)"
+  if [[ -z "$vendor" ]]; then
+    vendor="${cfg_vendor:-agy}"
+  fi
+  case "$vendor" in
+    agy|claude|codex) ;;
+    *) die "--vendor must be agy|claude|codex (got '$vendor')" ;;
+  esac
+  if [[ "$drill" -eq 1 ]]; then
+    if [[ -z "$exec_cmd" ]]; then
+      die "--drill requires an explicit inert --exec-cmd '<cmd>' (never spawns a live coordinator)"
+    fi
+    if [[ -z "$target_sess" ]]; then
+      die "--drill requires an explicit scratch --target-session <name> (must differ from coordinator session '$coord_sess')"
+    fi
+    if [[ "$target_sess" == "$coord_sess" || "$target_sess" == conductor-* || ( -n "$cur_sess" && "$target_sess" == "$cur_sess" ) ]]; then
+      die "refusing --drill against live/reserved coordinator session '$target_sess'; pass a scratch session"
+    fi
+  else
+    if [[ -z "$exec_cmd" ]]; then
+      if [[ "$vendor" != "agy" ]]; then
+        die "built-in rotate-coordinator launcher supports --vendor agy; pass --exec-cmd '<cmd>' explicitly for --vendor $vendor"
+      fi
+      if [[ -z "$model" ]]; then
+        die "built-in --vendor agy rotation requires explicit --model <id> (or pass --exec-cmd '<cmd>')"
+      fi
+    fi
+    if [[ -z "$target_sess" ]]; then
+      target_sess="$coord_sess"
+    elif [[ "$target_sess" != "$coord_sess" ]]; then
+      die "refusing non-drill rotation on non-coordinator session '$target_sess' (configured coordinator='$coord_sess')"
+    fi
+  fi
+  "$tmux_bin" has-session -t "=$target_sess" 2>/dev/null || die "target tmux session '$target_sess' does not exist"
+
+  # Reject --drill targeting a managed live worker session!
+  if [[ "$drill" -eq 1 ]]; then
+    local tgt_role tgt_depth
+    tgt_role="$("$tmux_bin" show-environment -t "=$target_sess" CONDUCTOR_ROLE 2>/dev/null | sed 's/^CONDUCTOR_ROLE=//' || true)"
+    tgt_depth="$("$tmux_bin" show-environment -t "=$target_sess" ORCHESTRATOR_DEPTH 2>/dev/null | sed 's/^ORCHESTRATOR_DEPTH=//' || true)"
+    if [[ "$tgt_role" == "worker" || ( -n "$tgt_depth" && "$tgt_depth" != "0" && "$tgt_depth" != -* ) ]]; then
+      die "refusing --drill against managed worker session '$target_sess' (role=${tgt_role:-unknown} depth=${tgt_depth:-unknown})"
+    fi
+  fi
+
+  # Capture and pin the exact target pane ID (%N) BEFORE scheduling so switching active panes
+  # during the idle-wait window can NEVER kill an unrelated pane.
+  local target_pane_id=""
+  if [[ -n "${TMUX_PANE:-}" && "$cur_sess" == "$target_sess" ]]; then
+    local pane_check
+    pane_check="$("$tmux_bin" display-message -p -t "$TMUX_PANE" '#{session_name}|#{pane_id}' 2>/dev/null || true)"
+    if [[ "$pane_check" != "${target_sess}|${TMUX_PANE}" ]]; then
+      die "TMUX_PANE '$TMUX_PANE' does not belong to target session '$target_sess'"
+    fi
+    target_pane_id="$TMUX_PANE"
+  else
+    local pane_list pane_count
+    pane_list="$("$tmux_bin" list-panes -s -t "=$target_sess" -F '#{pane_id}' 2>/dev/null || true)"
+    pane_count="$(printf '%s\n' "$pane_list" | awk 'NF{c++} END{print c+0}')"
+    if [[ "$pane_count" -ne 1 ]]; then
+      die "target session '$target_sess' has $pane_count panes; run from inside the target coordinator pane or pass a single-pane session"
+    fi
+    target_pane_id="$(printf '%s\n' "$pane_list" | awk 'NF{print; exit}')"
+  fi
+  [[ "$target_pane_id" == %* ]] || die "failed to resolve target pane ID for session '$target_sess'"
+
+  if [[ -z "$bootstrap" ]]; then
+    bootstrap="Coordinator lossless rotation handoff: run \`$SCRIPT_DIR/state-ledger.sh audit --repo . && $SCRIPT_DIR/state-ledger.sh recite --repo .\`, reconcile \`## 6. In-Flight & Re-arm\` with active tmux workers and git worktrees, re-arm the single-instance watcher, and continue all active lanes."
+  fi
+
+  local repo_scope
+  repo_scope="$("$python_bin" -I -B "$SCRIPT_DIR/conductor_lib.py" repo-scope "$cfg")"
+
+  # Prepare helper script and 0600 payload container BEFORE mutating config.json or stopping watchers!
+  local helper_script payload_json helper_log
+  helper_log="$state_dir/rotate-${target_sess}-$(date +%s)-$$.log"
+  helper_script="$(umask 077 && mktemp "$state_dir/rotate-helper.XXXXXX")"
+  payload_json="$(umask 077 && mktemp "$state_dir/rotate-payload.XXXXXX")"
+  chmod 600 "$helper_script" "$payload_json"
+
+  cat > "$helper_script" <<'PY'
+from __future__ import annotations
+
+import json, os, shlex, subprocess, sys, time, urllib.error, urllib.request
+from pathlib import Path
+
+os.umask(0o077)
+payload_path = sys.argv[1]
+self_path = os.path.abspath(__file__)
+cfg = {}
+try:
+    with open(payload_path, "r", encoding="utf-8") as fh:
+        cfg = json.load(fh)
+finally:
+    try:
+        os.remove(payload_path)
+    except OSError:
+        pass
+
+target_sess = cfg["target_sess"]
+target_pane_id = cfg["target_pane_id"]
+tmux_bin = cfg.get("tmux_bin") or "tmux"
+main_root = cfg["main_root"]
+vendor = cfg["vendor"]
+model = cfg["model"]
+effort = cfg["effort"]
+cli_mode = cfg["cli_mode"]
+skip_perms = bool(cfg.get("skip_perms", False))
+exec_cmd = cfg["exec_cmd"]
+bootstrap = cfg["bootstrap"]
+old_epoch = int(cfg.get("old_epoch", 0))
+new_epoch = int(cfg.get("new_epoch", 0))
+repo_scope = cfg["repo_scope"]
+drill = bool(cfg["drill"])
+cfg_path = cfg["cfg_path"]
+cfg_existed = bool(cfg.get("cfg_existed", True))
+default_slug = cfg.get("default_slug", "")
+script_dir = cfg["script_dir"]
+old_conv = cfg.get("old_conv", "")
+ls_addr = cfg.get("ls_addr", "")
+csrf_tok = cfg.get("csrf_tok", "")
+helper_log = cfg["helper_log"]
+
+
+def log(msg: str) -> None:
+    try:
+        fd = os.open(helper_log, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        with os.fdopen(fd, "a", encoding="utf-8") as fh:
+            fh.write(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {msg}\n")
+    except OSError:
+        pass
+
+
+def prune_old_logs() -> None:
+    try:
+        log_dir = Path(helper_log).parent
+        logs = sorted(log_dir.glob("rotate-*.log"), key=lambda p: p.stat().st_mtime, reverse=True)
+        for old in logs[10:]:
+            old.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def rollback_epoch_cas() -> None:
+    if drill:
+        return
+    try:
+        if script_dir not in sys.path:
+            sys.path.insert(0, script_dir)
+        import conductor_lib as cl
+
+        def _cas(data, _existed):
+            if int(data.get("coordinator_epoch") or 0) != new_epoch:
+                return False, "skipped_newer_epoch"
+            if not cfg_existed:
+                return "delete", "deleted_new_config"
+            data["coordinator_epoch"] = old_epoch
+            return True, "rolled_back"
+
+        res = cl.locked_config_update(Path(cfg_path), _cas, default_slug=default_slug)
+        log(f"rollback_epoch result={res} old_epoch={old_epoch} new_epoch={new_epoch}")
+    except Exception as exc:
+        log(f"rollback_epoch err={type(exc).__name__}")
+
+
+def conv_rpc(method: str, payload: dict) -> dict | None:
+    if not ls_addr or not csrf_tok:
+        return None
+    req = urllib.request.Request(
+        f"http://{ls_addr}/product.v1.ConversationService/{method}",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "Content-Type": "application/json",
+            "Connect-Protocol-Version": "1",
+            "x-antigravity-csrf-token": csrf_tok,
+        },
+        method="POST",
+    )
+    try:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(req, timeout=5) as resp:
+            parsed = json.loads(resp.read().decode("utf-8"))
+            return parsed if isinstance(parsed, dict) else None
+    except urllib.error.HTTPError as exc:
+        log(f"rpc {method} http_err={exc.code}")
+        return None
+    except Exception as exc:
+        log(f"rpc {method} err={type(exc).__name__}")
+        return None
+
+
+def verify_target_pane_and_epoch() -> bool:
+    chk = subprocess.run(
+        [tmux_bin, "display-message", "-p", "-t", target_pane_id, "#{session_name}|#{pane_id}"],
+        capture_output=True,
+        text=True,
+    )
+    if chk.returncode != 0 or chk.stdout.strip() != f"{target_sess}|{target_pane_id}":
+        log(f"pane_verify_failed expected={target_sess}|{target_pane_id} rc={chk.returncode}")
+        return False
+    if not drill:
+        if script_dir not in sys.path:
+            sys.path.insert(0, script_dir)
+        import conductor_lib as cl
+        live_cfg = cl.load_config(Path(cfg_path), default_slug=default_slug, strict=True)
+        if int(live_cfg.get("coordinator_epoch") or 0) != new_epoch:
+            log(f"epoch_verify_failed expected={new_epoch} got={live_cfg.get('coordinator_epoch')}")
+            return False
+    return True
+
+
+respawn_succeeded = False
+try:
+    log(
+        f"rotate start target={target_sess} pane={target_pane_id} vendor={vendor} "
+        f"epoch={new_epoch} drill={drill} model={model or '-'} effort={effort}"
+    )
+    if not drill and not exec_cmd and vendor == "agy" and old_conv and ls_addr and csrf_tok:
+        deadline = time.monotonic() + 30.0
+        while time.monotonic() < deadline:
+            res = conv_rpc("GetConversation", {"conversationId": old_conv})
+            st_obj = res.get("state") if isinstance(res, dict) else None
+            st = st_obj.get("runState", "") if isinstance(st_obj, dict) else ""
+            if st == "RUN_STATE_IDLE":
+                log("old conversation reached RUN_STATE_IDLE")
+                break
+            time.sleep(0.5)
+        else:
+            log("old conversation did not reach IDLE in 30s; proceeding with respawn")
+        conv_rpc("UpdateConversation", {"conversationId": old_conv, "annotations": {"archived": True}})
+        log("archived old conversation")
+    else:
+        time.sleep(0.3)
+
+    if not verify_target_pane_and_epoch():
+        rollback_epoch_cas()
+    else:
+        if drill:
+            # Drill mode MUST remain completely inert: never grant live epoch or coordinator credentials!
+            env_prefix = (
+                "unset CONDUCTOR_EPOCH CONDUCTOR_EPOCH_SCOPE "
+                "ANTIGRAVITY_CSRF_TOKEN ANTIGRAVITY_LS_ADDRESS ANTIGRAVITY_CONVERSATION_ID; "
+                "export CONDUCTOR_DRILL=1; "
+            )
+            shell_cmd = env_prefix + exec_cmd
+        else:
+            env_prefix = (
+                f"export CONDUCTOR_EPOCH={shlex.quote(str(new_epoch))} "
+                f"CONDUCTOR_EPOCH_SCOPE={shlex.quote(str(repo_scope))}; "
+            )
+            if exec_cmd:
+                shell_cmd = env_prefix + exec_cmd
+            else:
+                perm_flag = "--dangerously-skip-permissions " if skip_perms else ""
+                shell_cmd = (
+                    env_prefix
+                    + f"exec agy --model {shlex.quote(model)} --effort {shlex.quote(effort)} "
+                    + f"--mode {shlex.quote(cli_mode)} {perm_flag}"
+                    + f"--prompt-interactive {shlex.quote(bootstrap)}"
+                )
+        r = subprocess.run(
+            [tmux_bin, "respawn-pane", "-k", "-t", target_pane_id, "-c", main_root, shell_cmd],
+            capture_output=True,
+            text=True,
+        )
+        err_snip = " ".join((r.stderr or "").split())[:160]
+        log(f"respawn rc={r.returncode} pane={target_pane_id} stderr={err_snip or '-'}")
+        if r.returncode == 0:
+            respawn_succeeded = True
+        else:
+            rollback_epoch_cas()
+except BaseException as exc:
+    log(f"helper_exception err={type(exc).__name__}")
+    if not respawn_succeeded:
+        rollback_epoch_cas()
+finally:
+    prune_old_logs()
+    try:
+        os.remove(self_path)
+    except OSError:
+        pass
+PY
+
+  local old_epoch=0 new_epoch=0 cfg_existed=1
+  if [[ "$drill" -eq 0 ]]; then
+    # Stop default watcher and any repo-local .runtime/*/watch.lock cleanly by exact locked PID
+    if ! "$python_bin" -I -B "$WATCH_PY" --repo "$main_root" --stop >/dev/null; then
+      rm -f "$helper_script" "$payload_json"
+      die "failed to stop default watcher before rotation"
+    fi
+    local rt_wl
+    for rt_wl in "$main_root"/.runtime/*/watch.lock; do
+      [[ -f "$rt_wl" ]] || continue
+      if ! "$python_bin" -I -B "$WATCH_PY" --repo "$main_root" --lock-file "$rt_wl" --stop >/dev/null; then
+        rm -f "$helper_script" "$payload_json"
+        die "failed to stop watcher holding $rt_wl before rotation"
+      fi
+    done
+    # Enforce fail-closed rotation checkpoint BEFORE mutating epoch or respawning
+    if ! "$STATE_SH" checkpoint-check --repo "$main_root" --rotate; then
+      rm -f "$helper_script" "$payload_json"
+      exit 1
+    fi
+  fi
+
+  # Single atomic handoff: install signal handlers BEFORE publishing coordinator_epoch so ANY
+  # interruption, exception, payload write error, command build error, or tmux run-shell failure
+  # between epoch bump and handoff cleanly unlinks temp files and rolls back coordinator_epoch via CAS.
+  "$python_bin" -I -B - \
+    "$SCRIPT_DIR" "$cfg" "$common_dir" "$default_slug" "$coord_sess" \
+    "$target_sess" "$target_pane_id" "$tmux_bin" "$python_bin" "$main_root" \
+    "$vendor" "$model" "$effort" "$cli_mode" "$skip_perms" "$exec_cmd" "$bootstrap" \
+    "$repo_scope" "$drill" "$helper_script" "$payload_json" "$helper_log" <<'PY'
+import json, os, shlex, signal, subprocess, sys
+from pathlib import Path
+
+(
+    script_dir, cfg_s, common_dir_s, default_slug, coord_sess,
+    target_sess, target_pane_id, tmux_bin, python_bin, main_root,
+    vendor, model, effort, cli_mode, skip_perms_s, exec_cmd, bootstrap,
+    repo_scope, drill_s, helper_script, payload_json, helper_log,
+) = sys.argv[1:23]
+
+sys.path.insert(0, script_dir)
+import conductor_lib as cl
+
+cfg_path = Path(cfg_s)
+common_dir = Path(common_dir_s)
+drill = drill_s == "1"
+
+bumped = False
+scheduled = False
+old_epoch = int(os.environ.get("CONDUCTOR_EPOCH") or "0") if drill else 0
+new_epoch = old_epoch
+cfg_existed = True
+in_critical = False
+pending_sig = []
+
+
+def _sig_handler(signum, _frame):
+    if in_critical or scheduled:
+        pending_sig.append(signum)
+        return
+    raise KeyboardInterrupt(f"signal {signum}")
+
+
+for _sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+    signal.signal(_sig, _sig_handler)
+
+
+def _rollback_and_cleanup():
+    global in_critical
+    if scheduled:
+        return
+    in_critical = True
+    for fp in (helper_script, payload_json):
+        try:
+            os.unlink(fp)
+        except OSError:
+            pass
+    if bumped and not drill:
+        def _cas(data, _ex):
+            if int(data.get("coordinator_epoch") or 0) != new_epoch:
+                return False, None
+            if not cfg_existed:
+                return "delete", None
+            data["coordinator_epoch"] = old_epoch
+            return True, None
+        try:
+            cl.locked_config_update(cfg_path, _cas, default_slug=default_slug)
+        except Exception:
+            pass
+
+
+try:
+    if not drill:
+        def _bump(data, existed):
+            active_ops = cl.probe_active_operations(common_dir)
+            if active_ops:
+                raise RuntimeError("BLOCKED: " + "; ".join(active_ops))
+            old_e = int(data.get("coordinator_epoch") or 0)
+            new_e = old_e + 1
+            data["coordinator_epoch"] = new_e
+            if not data.get("project_slug"):
+                data["project_slug"] = default_slug
+            if not data.get("coordinator_session"):
+                data["coordinator_session"] = coord_sess or f"conductor-{data['project_slug']}"
+            if not data.get("coordinator_vendor") and vendor:
+                data["coordinator_vendor"] = vendor
+            return True, (old_e, new_e, existed)
+
+        in_critical = True
+        try:
+            old_epoch, new_epoch, cfg_existed = cl.locked_config_update(
+                cfg_path, _bump, default_slug=default_slug, require_epoch=True
+            )
+            bumped = True
+        finally:
+            in_critical = False
+        if pending_sig:
+            raise KeyboardInterrupt(f"signal {pending_sig[0]}")
+
+    payload = {
+        "target_sess": target_sess,
+        "target_pane_id": target_pane_id,
+        "tmux_bin": tmux_bin,
+        "main_root": main_root,
+        "vendor": vendor,
+        "model": model,
+        "effort": effort,
+        "cli_mode": cli_mode,
+        "skip_perms": skip_perms_s == "1",
+        "exec_cmd": exec_cmd,
+        "bootstrap": bootstrap,
+        "old_epoch": old_epoch,
+        "new_epoch": new_epoch,
+        "repo_scope": repo_scope,
+        "drill": drill,
+        "cfg_path": cfg_s,
+        "cfg_existed": cfg_existed,
+        "default_slug": default_slug,
+        "script_dir": script_dir,
+        "old_conv": os.environ.get("ANTIGRAVITY_CONVERSATION_ID", ""),
+        "ls_addr": os.environ.get("ANTIGRAVITY_LS_ADDRESS", ""),
+        "csrf_tok": os.environ.get("ANTIGRAVITY_CSRF_TOKEN", ""),
+        "helper_log": helper_log,
+    }
+    with open(payload_json, "w", encoding="utf-8") as fh:
+        json.dump(payload, fh, ensure_ascii=False)
+
+    run_cmd = " ".join(shlex.quote(a) for a in (python_bin, "-I", "-B", helper_script, payload_json))
+    in_critical = True
+    try:
+        res = subprocess.run([tmux_bin, "run-shell", "-b", run_cmd], capture_output=True, text=True, timeout=15)
+        if res.returncode == 0:
+            scheduled = True
+    finally:
+        in_critical = False
+    if not scheduled:
+        if pending_sig:
+            raise KeyboardInterrupt(f"signal {pending_sig[0]}")
+        err_msg = " ".join((res.stderr or "").split())[:160]
+        raise RuntimeError(f"tmux run-shell -b failed rc={res.returncode}: {err_msg or '-'}")
+    print(
+        f"ROTATE_SCHEDULED target={target_sess} pane={target_pane_id} vendor={vendor} "
+        f"epoch={new_epoch} scope={repo_scope} drill={1 if drill else 0} log={helper_log}"
+    )
+except PermissionError as exc:
+    _rollback_and_cleanup()
+    sys.stderr.write(str(exc) + "\n")
+    sys.exit(77)
+except KeyboardInterrupt as exc:
+    if scheduled:
+        sys.exit(0)
+    _rollback_and_cleanup()
+    sys.stderr.write(f"ERROR: interrupted before rotation handoff ({exc}); rolled back coordinator_epoch={old_epoch}\n")
+    sys.exit(130)
+except ValueError as exc:
+    _rollback_and_cleanup()
+    sys.stderr.write(f"ERROR: {exc}\n")
+    sys.exit(2)
+except BaseException as exc:
+    if scheduled:
+        sys.exit(0)
+    _rollback_and_cleanup()
+    sys.stderr.write(f"ERROR: {exc}\n")
+    sys.exit(1)
+PY
+}
+
 sub="${1:-}"
-[[ -n "$sub" ]] || { sed -n '2,15p' "$0"; exit 2; }
+[[ -n "$sub" ]] || { sed -n '2,17p' "$0"; exit 2; }
 shift
 case "$sub" in
   slug) cmd_slug "$@" ;;
@@ -809,6 +1368,7 @@ case "$sub" in
   answer) cmd_answer "$@" ;;
   list) cmd_list "$@" ;;
   kill) cmd_kill "$@" ;;
-  -h|--help) sed -n '2,15p' "$0" ;;
+  rotate-coordinator) cmd_rotate_coordinator "$@" ;;
+  -h|--help) sed -n '2,17p' "$0" ;;
   *) die "unknown subcommand '$sub'" ;;
 esac

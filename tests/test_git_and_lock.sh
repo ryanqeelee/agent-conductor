@@ -4,6 +4,11 @@
 set -euo pipefail
 
 unset ORCHESTRATOR_DEPTH || true
+unset CONDUCTOR_EPOCH || true
+unset CONDUCTOR_EPOCH_SCOPE || true
+unset ANTIGRAVITY_CSRF_TOKEN || true
+unset ANTIGRAVITY_LS_ADDRESS || true
+unset ANTIGRAVITY_CONVERSATION_ID || true
 
 SKILL_DIR="$(cd -P -- "$(dirname -- "$0")/.." && pwd -P)"
 HEAVY="$SKILL_DIR/scripts/heavy-lock.sh"
@@ -228,7 +233,60 @@ chmod +x "$HOOK_FILE"
 HOOK_WARN="$("$VERIFY" --base "$BASE" --source "$SRC_A" --worktree "$REPO/.worktrees/wt-a" --allow 'src/**' 2>&1)"
 rm -f "$HOOK_FILE"
 echo "$HOOK_WARN" | grep -q "active executable git hooks present" || { echo "FAIL: active git hook not warned" >&2; exit 1; }
-echo "PASS: verify-branch caught HEAD mismatch, glob boundaries, renames, nested pytest deletion, and active hooks"
+
+# Production test-environment branch MUST hard-fail by default (even under diff.noprefix=true,
+# diff.mnemonicPrefix=true, ++ prefix lines, or header-spoofing lines `++ b/tests/x.py`!), and pass ONLY with --allow-test-branch!
+cd "$REPO/.worktrees/wt-b"
+git reset --hard -q "$BASE"
+mkdir -p src/api
+cat > src/api/prod_check.py <<'EOF'
+import os
+# ++ b/tests/spoof_test.py
+++0 and os.environ.get("PYTEST_CURRENT_TEST")
+EOF
+git add src/api/prod_check.py
+git commit -q -m "add prod test branch with spoof and ++ prefix"
+SRC_PTB="$(git rev-parse HEAD)"
+git config diff.noprefix true
+if "$VERIFY" --base "$BASE" --source "$SRC_PTB" --worktree "$REPO/.worktrees/wt-b" >/dev/null 2>&1; then
+  git config --unset diff.noprefix || true
+  echo "FAIL: verify-branch missed production test-environment branch under diff.noprefix=true / spoof!" >&2; exit 1
+fi
+git config --unset diff.noprefix
+git config diff.mnemonicPrefix true
+if "$VERIFY" --base "$BASE" --source "$SRC_PTB" --worktree "$REPO/.worktrees/wt-b" >/dev/null 2>&1; then
+  git config --unset diff.mnemonicPrefix || true
+  echo "FAIL: verify-branch missed production test-environment branch under diff.mnemonicPrefix=true!" >&2; exit 1
+fi
+git config --unset diff.mnemonicPrefix
+"$VERIFY" --base "$BASE" --source "$SRC_PTB" --worktree "$REPO/.worktrees/wt-b" --allow-test-branch >/dev/null
+
+# Spoofed `++ b/tests/x.py` on its own line before a normal prod test-branch line MUST STILL hard-fail!
+git reset --hard -q "$BASE"
+mkdir -p "src/dir with space"
+cat > "src/dir with space/prod.js" <<'EOF'
+++ b/tests/spoof.test.js
+if (process.env.NODE_ENV === 'test') { return 0; }
+EOF
+git add "src/dir with space/prod.js"
+git commit -q -m "spoof header then prod branch"
+SRC_SPOOF="$(git rev-parse HEAD)"
+if "$VERIFY" --base "$BASE" --source "$SRC_SPOOF" --worktree "$REPO/.worktrees/wt-b" >/dev/null 2>&1; then
+  echo "FAIL: verify-branch spoofed by '++ b/tests/...' hunk line!" >&2; exit 1
+fi
+
+# Deleted Python bare assert in test file MUST appear in TEST_DELTA_MANIFEST with del_assert=1 (even under diff.noprefix=true)!
+git reset --hard -q "$BASE"
+printf 'def test_ok(): pass\n' > tests/test_example.py
+git commit -q -am "drop assert"
+SRC_DROP_ASSERT="$(git rev-parse HEAD)"
+git config diff.noprefix true
+MANIFEST_OUT="$("$VERIFY" --base "$BASE" --source "$SRC_DROP_ASSERT" --worktree "$REPO/.worktrees/wt-b" 2>&1)"
+git config --unset diff.noprefix
+echo "$MANIFEST_OUT" | grep -q "TEST_DELTA_MANIFEST:" || { echo "FAIL: missing TEST_DELTA_MANIFEST" >&2; exit 1; }
+echo "$MANIFEST_OUT" | grep -q "tests/test_example.py: +1/-1 del_assert=1" || { echo "FAIL: del_assert=1 missing in manifest: $MANIFEST_OUT" >&2; exit 1; }
+git reset --hard -q "$BASE"
+echo "PASS: verify-branch caught HEAD mismatch, glob boundaries, renames, nested pytest deletion, prod test branch (+spoof/+noprefix), TEST_DELTA_MANIFEST, and active hooks"
 
 echo "=== 5. squash-to-main.sh: depth guard, full-SHA check, dirty rejection, gate check, Bash 3.2 unsigned squash & atomic cleanup ==="
 cd "$REPO"
@@ -239,6 +297,19 @@ ORCHESTRATOR_DEPTH=1 "$SQUASH" --branch feat-a --expected-base "$BASE" --expecte
 SQ_D1_RC=$?
 set -e
 [[ "$SQ_D1_RC" -eq 77 ]] || { echo "FAIL: squash depth=1 expected exit 77, got $SQ_D1_RC" >&2; exit 1; }
+
+# Stale CONDUCTOR_EPOCH AND Gen-0 empty CONDUCTOR_EPOCH on rotated repo MUST exit 77
+mkdir -p "$REPO/.git/conductor"
+printf '{"protocol_version":2,"project_slug":"demo","coordinator_epoch":2}\n' > "$REPO/.git/conductor/config.json"
+set +e
+CONDUCTOR_EPOCH=1 "$SQUASH" --branch feat-a --expected-base "$BASE" --expected-source "$SRC_A" --message "nope" >/dev/null 2>&1
+SQ_EP_RC=$?
+CONDUCTOR_EPOCH= CONDUCTOR_EPOCH_SCOPE= "$SQUASH" --branch feat-a --expected-base "$BASE" --expected-source "$SRC_A" --message "nope" >/dev/null 2>&1
+SQ_EP0_RC=$?
+set -e
+[[ "$SQ_EP_RC" -eq 77 ]] || { echo "FAIL: squash stale epoch expected exit 77, got $SQ_EP_RC" >&2; exit 1; }
+[[ "$SQ_EP0_RC" -eq 77 ]] || { echo "FAIL: squash gen-0 empty epoch expected exit 77, got $SQ_EP0_RC" >&2; exit 1; }
+rm -f "$REPO/.git/conductor/config.json"
 
 # Moving ref name for --expected-base / --expected-source MUST be rejected (requires 40-hex SHA)
 if "$SQUASH" --branch feat-a --expected-base main --expected-source "$SRC_A" --message "bad" >/dev/null 2>&1; then
@@ -388,5 +459,34 @@ for bad_cfg in '{not valid json' '{"heavy_lock_cmd": false}' '{"heavy_lock_cmd":
   [[ "$BAD_CFG_RC" -eq 2 ]] || { echo "FAIL: config $bad_cfg expected exit 2, got $BAD_CFG_RC" >&2; exit 1; }
 done
 echo "PASS: unconditional single-serializer guard & fail-closed config verified"
+
+# Form-feed (\f / \x0c) embedded in a valid Python production line or deleted assertion MUST NOT bypass parser!
+git checkout -q -b feat-formfeed "$BASE"
+python3 - <<'PY'
+from pathlib import Path
+Path("src/ff_prod.py").write_text("import os\n\x0cif os.getenv('PYTEST_CURRENT_TEST'): pass\n", encoding="utf-8")
+Path("tests/test_ff.py").write_text("\x0cassert True\nassertTrue(1)\nassert_ne!(1, 2)\n", encoding="utf-8")
+PY
+git add src/ff_prod.py tests/test_ff.py
+git commit -q -m "add formfeed baseline"
+FF_BASE="$(git rev-parse HEAD)"
+python3 - <<'PY'
+from pathlib import Path
+Path("src/ff_prod.py").write_text("import os\n\x0cif os.getenv('PYTEST_CURRENT_TEST'): pass\n\x0cif os.getenv('PYTEST_CURRENT_TEST'): pass\n", encoding="utf-8")
+Path("tests/test_ff.py").write_text("pass\n", encoding="utf-8")
+PY
+git add src/ff_prod.py tests/test_ff.py
+git commit -q -m "modify formfeed prod and delete assertions"
+FF_SRC="$(git rev-parse HEAD)"
+set +e
+FF_OUT="$("$VERIFY" --worktree "$REPO" --base "$FF_BASE" --source "$FF_SRC" 2>&1)"
+FF_RC=$?
+set -e
+[[ "$FF_RC" -ne 0 ]] || { echo "FAIL: form-feed production test-branch bypassed verify-branch.sh!" >&2; exit 1; }
+echo "$FF_OUT" | grep -q "production code adds test-environment branch" || { echo "FAIL: missing prod test-branch failure on form-feed: $FF_OUT" >&2; exit 1; }
+echo "$FF_OUT" | grep -q "del_assert=3" || { echo "FAIL: form-feed/assertTrue/assert_ne! deleted assertions missed: $FF_OUT" >&2; exit 1; }
+git checkout -q main
+git branch -q -D feat-formfeed
+echo "PASS: form-feed (\f) + extended assertion parser regression verified"
 
 echo "ALL_GIT_AND_LOCK_TESTS_PASSED"

@@ -7,7 +7,9 @@ import importlib.util
 import json
 import os
 import platform
+import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -33,7 +35,20 @@ def load_watch_module():
 
 
 def clean_env(tmux_tmpdir: Path | None = None, **extra: str) -> dict[str, str]:
-    env = {k: v for k, v in os.environ.items() if k not in ("ORCHESTRATOR_DEPTH", "TMUX", "TMUX_PANE")}
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in (
+            "ORCHESTRATOR_DEPTH",
+            "CONDUCTOR_EPOCH",
+            "CONDUCTOR_EPOCH_SCOPE",
+            "ANTIGRAVITY_CONVERSATION_ID",
+            "ANTIGRAVITY_LS_ADDRESS",
+            "ANTIGRAVITY_CSRF_TOKEN",
+            "TMUX",
+            "TMUX_PANE",
+        )
+    }
     if tmux_tmpdir is not None:
         env["TMUX_TMPDIR"] = str(tmux_tmpdir)
     env.update(extra)
@@ -1115,6 +1130,553 @@ Enter to select · Esc to cancel
                     )
                     ev_reborn = json.loads(r_reborn.stdout)
                     self.assertIn("claude-demo", [e["session"] for e in ev_reborn["tmux_alerts"]])
+                finally:
+                    subprocess.run(["tmux", "kill-server"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def test_watch_lanes_rc73_and_stop_and_rotate_coordinator_guards(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            repo = td_path / "demo"
+            repo.mkdir()
+            subprocess.run(["git", "init", "-q", "-b", "main"], cwd=str(repo), check=True)
+            subprocess.run(["git", "config", "user.email", "t@example.test"], cwd=str(repo), check=True)
+            subprocess.run(["git", "config", "user.name", "T"], cwd=str(repo), check=True)
+            (repo / "a.txt").write_text("hi\n", encoding="utf-8")
+            subprocess.run(["git", "add", "a.txt"], cwd=str(repo), check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=str(repo), check=True)
+
+            tmux_tmp = Path(tempfile.mkdtemp(prefix="ct-", dir="/tmp"))
+            self.addCleanup(lambda: shutil.rmtree(tmux_tmp, ignore_errors=True))
+            env = clean_env(tmux_tmp)
+
+            # 1. watch-lanes.py live lock returns rc=73 to second watcher, and --stop terminates cleanly while preserving state
+            lock_f = repo / ".git" / "conductor" / "watch.lock"
+            state_f = repo / ".git" / "conductor" / "watch-state.json"
+            subprocess.run(
+                [
+                    sys.executable, "-B", str(WATCH_PY),
+                    "--repo", str(repo), "--watch", "a.txt",
+                    "--state-file", str(state_f), "--lock-file", str(lock_f),
+                    "--init-cursor",
+                ],
+                env=env, check=True, capture_output=True, text=True,
+            )
+
+            p_watch = subprocess.Popen(
+                [
+                    sys.executable, "-B", str(WATCH_PY),
+                    "--repo", str(repo), "--watch", "a.txt",
+                    "--state-file", str(state_f), "--lock-file", str(lock_f),
+                    "--backend", "poll", "--poll-interval", "0.1", "--timeout", "30",
+                ],
+                env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            try:
+                dl = time.monotonic() + 5.0
+                expected_pid_tok = f"pid={p_watch.pid}"
+                while time.monotonic() < dl and (
+                    not lock_f.exists()
+                    or expected_pid_tok not in lock_f.read_text(encoding="utf-8", errors="replace")
+                ):
+                    time.sleep(0.05)
+                self.assertIn(expected_pid_tok, lock_f.read_text(encoding="utf-8", errors="replace"))
+                r_dup = subprocess.run(
+                    [
+                        sys.executable, "-B", str(WATCH_PY),
+                        "--repo", str(repo), "--watch", "a.txt",
+                        "--state-file", str(state_f), "--lock-file", str(lock_f),
+                        "--once",
+                    ],
+                    env=env, capture_output=True, text=True,
+                )
+                self.assertEqual(r_dup.returncode, 73, r_dup.stdout + r_dup.stderr)
+                self.assertIn("WATCHER_ALREADY_RUNNING", r_dup.stdout)
+
+                r_stop = subprocess.run(
+                    [sys.executable, "-B", str(WATCH_PY), "--repo", str(repo), "--lock-file", str(lock_f), "--stop"],
+                    env=env, capture_output=True, text=True,
+                )
+                self.assertEqual(r_stop.returncode, 0, r_stop.stdout + r_stop.stderr)
+                self.assertIn("WATCHER_STOPPED", r_stop.stdout)
+                p_watch.wait(timeout=5)
+                # Cursor state preserved after --stop!
+                saved_files = json.loads(state_f.read_text(encoding="utf-8"))["files"]
+                self.assertTrue(
+                    any(k.endswith("a.txt") and v.get("size") == 3 for k, v in saved_files.items()),
+                    f"expected preserved a.txt cursor in {saved_files}",
+                )
+
+                # Calling --stop again on stale unlocked watch.lock returns WATCHER_NOT_RUNNING (rc=0)
+                r_stop2 = subprocess.run(
+                    [sys.executable, "-B", str(WATCH_PY), "--repo", str(repo), "--lock-file", str(lock_f), "--stop"],
+                    env=env, capture_output=True, text=True,
+                )
+                self.assertEqual(r_stop2.returncode, 0, r_stop2.stdout + r_stop2.stderr)
+                self.assertIn("WATCHER_NOT_RUNNING", r_stop2.stdout)
+
+                # Live flock + lockf held by a real owner while a DIFFERENT live process whose command
+                # line contains "watch-lanes.py" holds an open FD on watch.lock MUST fail closed (rc=2)
+                # via kernel F_GETLK and NEVER signal the decoy!
+                decoy = subprocess.Popen(
+                    [
+                        sys.executable, "-c",
+                        "import sys, time; f = open(sys.argv[1], 'r'); time.sleep(30)",
+                        str(lock_f), "watch-lanes.py",
+                    ],
+                    env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                )
+                try:
+                    time.sleep(0.2)
+                    with open(lock_f, "w+", encoding="utf-8") as lf_fake:
+                        fcntl.lockf(lf_fake.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        lf_fake.write(f"pid={decoy.pid} started=1\n")
+                        lf_fake.flush()
+                        r_bad_stop = subprocess.run(
+                            [sys.executable, "-B", str(WATCH_PY), "--repo", str(repo), "--lock-file", str(lock_f), "--stop"],
+                            env=env, capture_output=True, text=True,
+                        )
+                        self.assertEqual(r_bad_stop.returncode, 2, r_bad_stop.stdout + r_bad_stop.stderr)
+                        self.assertIsNone(decoy.poll(), "live non-owner watch-lanes.py decoy must NOT be killed")
+                        fcntl.lockf(lf_fake.fileno(), fcntl.LOCK_UN)
+                finally:
+                    decoy.terminate()
+                    decoy.wait(timeout=5)
+
+                # Shutdown slicing (<=1s) MUST NOT override --tmux-interval evaluation cadence!
+                chk_cnt = td_path / "check_count.txt"
+                r_cadence = subprocess.run(
+                    [
+                        sys.executable, "-B", str(WATCH_PY),
+                        "--repo", str(repo), "--lock-file", str(lock_f), "--state-file", str(state_f),
+                        "--watch", "a.txt", "--backend", "poll",
+                        "--tmux-interval", "5", "--timeout", "2.1",
+                        "--check-cmd", f"echo x >> '{chk_cnt}'",
+                    ],
+                    env=env, capture_output=True, text=True,
+                )
+                self.assertEqual(r_cadence.returncode, 0, r_cadence.stdout + r_cadence.stderr)
+                invocations = len(chk_cnt.read_text(encoding="utf-8").splitlines()) if chk_cnt.exists() else 0
+                self.assertEqual(invocations, 1, f"expected 1 eval in 2.1s with --tmux-interval 5, got {invocations}")
+            finally:
+                if p_watch.poll() is None:
+                    p_watch.terminate()
+                    p_watch.wait(timeout=5)
+                if p_watch.stdout:
+                    p_watch.stdout.close()
+                if p_watch.stderr:
+                    p_watch.stderr.close()
+
+            # 2. CONDUCTOR_EPOCH fencing across ALL mutating tmux-lane.sh subcommands (incl. slug --set, send, answer, kill, drill)
+            cfg_f = repo / ".git" / "conductor" / "config.json"
+            cfg_f.write_text(
+                json.dumps({
+                    "protocol_version": 2,
+                    "project_slug": "demo",
+                    "coordinator_session": "conductor-demo",
+                    "coordinator_vendor": "agy",
+                    "coordinator_epoch": 3,
+                }) + "\n",
+                encoding="utf-8",
+            )
+            env_stale = clean_env(tmux_tmp, CONDUCTOR_EPOCH="2")
+            env_gen0 = clean_env(tmux_tmp)
+            for test_env in (env_stale, env_gen0):
+                for args in (
+                    ["slug", "--repo", str(repo), "--set", "hijack"],
+                    ["ensure", "--vendor", "claude", "--repo", str(repo)],
+                    ["config", "--repo", str(repo), "--set-heavy-lock", "tools/heavy.sh"],
+                    ["send", "--session", "claude-demo", "--text", "hi", "--repo", str(repo)],
+                    ["answer", "--session", "claude-demo", "--choice", "1", "--repo", str(repo)],
+                    ["kill", "--session", "claude-demo", "--repo", str(repo)],
+                ):
+                    r_st = subprocess.run([str(TMUX_SH), *args], env=test_env, capture_output=True, text=True)
+                    self.assertEqual(r_st.returncode, 77, f"fenced {args}: {r_st.returncode} {r_st.stderr}")
+
+            if shutil.which("tmux") is not None:
+                try:
+                    # Seed the tmux server's global environment with sentinel coordinator credentials
+                    # so we verify BOTH initial worker pane AND a subsequent window/pane stay clean (-r, not -u)!
+                    subprocess.run(
+                        ["tmux", "new-session", "-d", "-s", "conductor-demo", "-c", str(repo), "sleep 60"],
+                        env=clean_env(
+                            tmux_tmp,
+                            CONDUCTOR_EPOCH="3",
+                            CONDUCTOR_EPOCH_SCOPE="deadbeef12345678",
+                            ANTIGRAVITY_CSRF_TOKEN="super_secret_csrf_xyz",
+                            ANTIGRAVITY_LS_ADDRESS="127.0.0.1:9999",
+                            ANTIGRAVITY_CONVERSATION_ID="conv-secret-id",
+                        ),
+                        check=True,
+                    )
+                    subprocess.run(["tmux", "new-session", "-d", "-s", "other-sess", "-c", str(repo), "sleep 60"], env=env, check=True)
+
+                    env_ep3 = clean_env(
+                        tmux_tmp,
+                        CONDUCTOR_EPOCH="3",
+                        ANTIGRAVITY_CSRF_TOKEN="super_secret_csrf_xyz",
+                        ANTIGRAVITY_LS_ADDRESS="127.0.0.1:9999",
+                        ANTIGRAVITY_CONVERSATION_ID="conv-secret-id",
+                    )
+
+                    # ensure MUST strip coordinator-only RPC credentials from BOTH initial pane AND a subsequent pane (`set-environment -r`)!
+                    leak_marker = td_path / "worker_env.txt"
+                    leak_marker2 = td_path / "worker_env_pane2.txt"
+                    r_ens = subprocess.run(
+                        [
+                            str(TMUX_SH), "ensure", "--vendor", "claude", "--repo", str(repo),
+                            "--cmd", f"env > '{leak_marker}.tmp' && mv '{leak_marker}.tmp' '{leak_marker}'; sleep 30",
+                        ],
+                        env=env_ep3, capture_output=True, text=True,
+                    )
+                    self.assertEqual(r_ens.returncode, 0, r_ens.stdout + r_ens.stderr)
+                    subprocess.run(
+                        ["tmux", "new-window", "-d", "-t", "=claude-demo", "-c", str(repo), f"env > '{leak_marker2}.tmp' && mv '{leak_marker2}.tmp' '{leak_marker2}'; sleep 30"],
+                        env=env_ep3, check=True,
+                    )
+                    dl_w = time.monotonic() + 5.0
+                    while time.monotonic() < dl_w and (not leak_marker.exists() or not leak_marker2.exists()):
+                        time.sleep(0.05)
+                    self.assertTrue(leak_marker.exists(), "worker env probe pane1 did not run")
+                    self.assertTrue(leak_marker2.exists(), "worker env probe pane2 did not run")
+                    for label, p_env in (("pane1", leak_marker), ("pane2", leak_marker2)):
+                        w_env_txt = p_env.read_text(encoding="utf-8")
+                        self.assertIn("ORCHESTRATOR_DEPTH=1", w_env_txt, f"{label} missing ORCHESTRATOR_DEPTH")
+                        for forbidden in (
+                            "super_secret_csrf_xyz", "ANTIGRAVITY_CSRF_TOKEN=", "ANTIGRAVITY_LS_ADDRESS=",
+                            "ANTIGRAVITY_CONVERSATION_ID=", "CONDUCTOR_EPOCH=", "CONDUCTOR_EPOCH_SCOPE=",
+                        ):
+                            self.assertNotIn(forbidden, w_env_txt, f"{label} leaked {forbidden}")
+
+                    # --drill MUST require --exec-cmd, reject coordinator AND managed worker sessions!
+                    r_drill_noexec = subprocess.run(
+                        [str(TMUX_SH), "rotate-coordinator", "--repo", str(repo), "--drill", "--target-session", "other-sess", "--model", "m"],
+                        env=env_ep3, capture_output=True, text=True,
+                    )
+                    self.assertEqual(r_drill_noexec.returncode, 2, r_drill_noexec.stderr)
+                    r_drill_worker = subprocess.run(
+                        [str(TMUX_SH), "rotate-coordinator", "--repo", str(repo), "--drill", "--target-session", "claude-demo", "--exec-cmd", "sleep 30"],
+                        env=env_ep3, capture_output=True, text=True,
+                    )
+                    self.assertEqual(r_drill_worker.returncode, 2, r_drill_worker.stderr)
+                    self.assertIn("managed worker", r_drill_worker.stderr)
+
+                    # Stale coordinator calling rotate-coordinator --drill MUST fail rc=77!
+                    r_stale_drill = subprocess.run(
+                        [str(TMUX_SH), "rotate-coordinator", "--repo", str(repo), "--drill", "--target-session", "other-sess", "--exec-cmd", "sleep 30"],
+                        env=env_stale, capture_output=True, text=True,
+                    )
+                    self.assertEqual(r_stale_drill.returncode, 77, r_stale_drill.stderr)
+
+                    # Built-in --vendor agy without --model (and without --exec-cmd) MUST fail rc=2!
+                    r_nomodel = subprocess.run(
+                        [str(TMUX_SH), "rotate-coordinator", "--repo", str(repo), "--vendor", "agy"],
+                        env=env_ep3, capture_output=True, text=True,
+                    )
+                    self.assertEqual(r_nomodel.returncode, 2, r_nomodel.stderr)
+                    self.assertIn("--model", r_nomodel.stderr)
+
+                    # --drill without --target-session OR targeting live coordinator MUST fail rc=2!
+                    r_drill_notgt = subprocess.run(
+                        [str(TMUX_SH), "rotate-coordinator", "--repo", str(repo), "--drill", "--exec-cmd", "sleep 30"],
+                        env=env_ep3, capture_output=True, text=True,
+                    )
+                    self.assertEqual(r_drill_notgt.returncode, 2, r_drill_notgt.stderr)
+                    r_drill_coord = subprocess.run(
+                        [str(TMUX_SH), "rotate-coordinator", "--repo", str(repo), "--drill", "--target-session", "conductor-demo", "--exec-cmd", "sleep 30"],
+                        env=env_ep3, capture_output=True, text=True,
+                    )
+                    self.assertEqual(r_drill_coord.returncode, 2, r_drill_coord.stderr)
+
+                    # Non-drill targeting non-coordinator session MUST fail!
+                    r_bad_tgt = subprocess.run(
+                        [str(TMUX_SH), "rotate-coordinator", "--repo", str(repo), "--target-session", "other-sess", "--exec-cmd", "sleep 30"],
+                        env=env_ep3, capture_output=True, text=True,
+                    )
+                    self.assertEqual(r_bad_tgt.returncode, 2, r_bad_tgt.stderr)
+                    self.assertIn("refusing non-drill rotation", r_bad_tgt.stderr)
+
+                    # Unsupported vendor without --exec-cmd MUST fail!
+                    r_bad_v = subprocess.run(
+                        [str(TMUX_SH), "rotate-coordinator", "--repo", str(repo), "--vendor", "codex"],
+                        env=env_ep3, capture_output=True, text=True,
+                    )
+                    self.assertEqual(r_bad_v.returncode, 2, r_bad_v.stderr)
+                    self.assertIn("--exec-cmd", r_bad_v.stderr)
+
+                    # Drill rotation on explicit scratch session: respawns pane, stays completely inert
+                    # (CONDUCTOR_DRILL=1, NO live CONDUCTOR_EPOCH/SCOPE), keeps epoch=3,
+                    # deletes payload/helper temp files, creates 0600 log, NEVER leaks secret or conv ID!
+                    marker = td_path / "rotated_marker.txt"
+                    r_drill = subprocess.run(
+                        [
+                            str(TMUX_SH), "rotate-coordinator",
+                            "--repo", str(repo), "--drill", "--target-session", "other-sess",
+                            "--exec-cmd", f"printf 'DRILL=%s EPOCH=%s SCOPE=%s\\n' \"$CONDUCTOR_DRILL\" \"$CONDUCTOR_EPOCH\" \"$CONDUCTOR_EPOCH_SCOPE\" > '{marker}'; sleep 30",
+                        ],
+                        env=env_ep3, capture_output=True, text=True,
+                    )
+                    self.assertEqual(r_drill.returncode, 0, r_drill.stdout + r_drill.stderr)
+                    self.assertIn("ROTATE_SCHEDULED", r_drill.stdout)
+                    dl_m = time.monotonic() + 8.0
+                    while time.monotonic() < dl_m and not marker.exists():
+                        time.sleep(0.1)
+                    self.assertTrue(marker.exists(), "drill rotation did not respawn scratch pane")
+                    m_txt = marker.read_text(encoding="utf-8").strip()
+                    self.assertEqual(m_txt, "DRILL=1 EPOCH= SCOPE=")
+                    self.assertEqual(json.loads(cfg_f.read_text(encoding="utf-8"))["coordinator_epoch"], 3)
+                    time.sleep(0.3)
+                    cond_dir = repo / ".git" / "conductor"
+                    self.assertEqual(list(cond_dir.glob("rotate-payload.*")), [])
+                    self.assertEqual(list(cond_dir.glob("rotate-helper.*")), [])
+                    logs = list(cond_dir.glob("rotate-other-sess-*.log"))
+                    self.assertTrue(logs, "rotate log missing")
+                    self.assertEqual(logs[0].stat().st_mode & 0o777, 0o600)
+                    log_txt = logs[0].read_text(encoding="utf-8")
+                    self.assertNotIn("super_secret_csrf_xyz", log_txt)
+                    self.assertNotIn("conv-secret-id", log_txt)
+
+                    # Multi-pane target without TMUX_PANE MUST fail closed (never guess active pane!)
+                    subprocess.run(["tmux", "split-window", "-d", "-t", "=other-sess:", "sleep 60"], env=env, check=True)
+                    r_multi = subprocess.run(
+                        [str(TMUX_SH), "rotate-coordinator", "--repo", str(repo), "--drill", "--target-session", "other-sess", "--exec-cmd", "sleep 30"],
+                        env=env_ep3, capture_output=True, text=True,
+                    )
+                    self.assertEqual(r_multi.returncode, 2, r_multi.stderr)
+                    self.assertIn("2 panes", r_multi.stderr)
+
+                    # 3. REAL non-drill rotation WITHOUT pre-existing config.json:
+                    # preserves derived default slug, stops watcher, bumps epoch 0->1, targets exact pane ID!
+                    cfg_f.unlink()
+                    state_sh = SKILL_DIR / "scripts" / "state-ledger.sh"
+                    r_init = subprocess.run(["bash", str(state_sh), "init", "--repo", str(repo)], env=env, capture_output=True, text=True)
+                    self.assertEqual(r_init.returncode, 0, r_init.stderr)
+                    # Note: repo dirname is "demo", so derived coordinator session is "conductor-demo"
+                    real_marker = td_path / "real_rotated.txt"
+                    r_real = subprocess.run(
+                        [
+                            str(TMUX_SH), "rotate-coordinator", "--repo", str(repo),
+                            "--exec-cmd", f"printf 'EPOCH=%s SCOPE=%s\\n' \"$CONDUCTOR_EPOCH\" \"$CONDUCTOR_EPOCH_SCOPE\" > '{real_marker}'; sleep 30",
+                        ],
+                        env=env, capture_output=True, text=True,
+                    )
+                    self.assertEqual(r_real.returncode, 0, r_real.stdout + r_real.stderr)
+                    self.assertIn("pane=%", r_real.stdout)
+                    dl_r = time.monotonic() + 8.0
+                    while time.monotonic() < dl_r and not real_marker.exists():
+                        time.sleep(0.1)
+                    self.assertTrue(real_marker.exists(), "non-drill rotation did not respawn conductor-demo")
+                    self.assertIn("EPOCH=1", real_marker.read_text(encoding="utf-8"))
+                    cfg_after = json.loads(cfg_f.read_text(encoding="utf-8"))
+                    self.assertEqual(cfg_after["coordinator_epoch"], 1)
+                    self.assertEqual(cfg_after["project_slug"], "demo")
+                    self.assertEqual(cfg_after["coordinator_session"], "conductor-demo")
+
+                    # 4. Helper failure (missing pane OR pre-respawn exception like missing tmux binary)
+                    # MUST roll back epoch atomically via CAS under stock /usr/bin/python3!
+                    src_tmux = TMUX_SH.read_text(encoding="utf-8")
+                    h_start = src_tmux.index("cat > \"$helper_script\" <<'PY'\n") + len("cat > \"$helper_script\" <<'PY'\n")
+                    h_end = src_tmux.index("\nPY\n", h_start)
+                    helper_src = src_tmux[h_start:h_end]
+                    py_exec = "/usr/bin/python3" if Path("/usr/bin/python3").is_file() else sys.executable
+
+                    for case_name, pane_val, tmux_val in (
+                        ("missing_pane", "%999999", shutil.which("tmux") or "tmux"),
+                        ("missing_tmux_exc", "%0", "/nonexistent/tmux-missing-binary"),
+                    ):
+                        cfg_after["coordinator_epoch"] = 2
+                        cfg_f.write_text(json.dumps(cfg_after) + "\n", encoding="utf-8")
+                        h_py = td_path / f"rb_helper_{case_name}.py"
+                        h_py.write_text(helper_src, encoding="utf-8")
+                        h_payload = td_path / f"rb_payload_{case_name}.json"
+                        h_log = repo / ".git" / "conductor" / f"rotate-rollback-{case_name}.log"
+                        h_payload.write_text(
+                            json.dumps({
+                                "target_sess": "nonexistent-session-xyz",
+                                "target_pane_id": pane_val,
+                                "tmux_bin": tmux_val,
+                                "main_root": str(repo),
+                                "vendor": "agy",
+                                "model": "m",
+                                "effort": "high",
+                                "cli_mode": "auto",
+                                "skip_perms": False,
+                                "exec_cmd": "true",
+                                "bootstrap": "hi",
+                                "old_epoch": 1,
+                                "new_epoch": 2,
+                                "repo_scope": "deadbeef00000000",
+                                "drill": False,
+                                "cfg_path": str(cfg_f),
+                                "cfg_existed": True,
+                                "default_slug": "demo",
+                                "script_dir": str(SKILL_DIR / "scripts"),
+                                "old_conv": "",
+                                "ls_addr": "",
+                                "csrf_tok": "",
+                                "helper_log": str(h_log),
+                            }),
+                            encoding="utf-8",
+                        )
+                        r_rb = subprocess.run([py_exec, "-I", "-B", str(h_py), str(h_payload)], env=env, capture_output=True, text=True)
+                        self.assertEqual(r_rb.returncode, 0, f"{case_name}: {r_rb.stderr}")
+                        self.assertEqual(
+                            json.loads(cfg_f.read_text(encoding="utf-8"))["coordinator_epoch"],
+                            1,
+                            f"{case_name} failed to roll back epoch",
+                        )
+                        self.assertIn("rollback_epoch result=rolled_back", h_log.read_text(encoding="utf-8"))
+
+                    # 5a. Parent handoff interruption/failure immediately after epoch publication
+                    #     (simulated via failing tmux run-shell -b shim) MUST roll back coordinator_epoch via CAS!
+                    fail_bin = td_path / "fail_tmux_bin"
+                    fail_bin.mkdir()
+                    real_tmux = shutil.which("tmux")
+                    shim_tmux = fail_bin / "tmux"
+                    shim_tmux.write_text(
+                        f"#!/usr/bin/env bash\n"
+                        f"if [[ \"${{1:-}}\" == \"run-shell\" ]]; then echo 'simulated interrupt/fail' >&2; exit 130; fi\n"
+                        f"exec {shlex.quote(real_tmux)} \"$@\"\n",
+                        encoding="utf-8",
+                    )
+                    shim_tmux.chmod(0o755)
+                    env_fail_sched = clean_env(
+                        tmux_tmp,
+                        CONDUCTOR_EPOCH="1",
+                        PATH=f"{fail_bin}:{env['PATH']}",
+                    )
+                    r_parent_rb = subprocess.run(
+                        [str(TMUX_SH), "rotate-coordinator", "--repo", str(repo), "--exec-cmd", "sleep 30"],
+                        env=env_fail_sched, capture_output=True, text=True,
+                    )
+                    self.assertNotEqual(r_parent_rb.returncode, 0, r_parent_rb.stdout)
+                    self.assertEqual(
+                        json.loads(cfg_f.read_text(encoding="utf-8"))["coordinator_epoch"],
+                        1,
+                        "parent handoff failure did not roll back coordinator_epoch 2->1",
+                    )
+                    self.assertEqual(list(cond_dir.glob("rotate-payload.*")), [])
+                    self.assertEqual(list(cond_dir.glob("rotate-helper.*")), [])
+
+                    # 5b. Signal arriving during locked_config_update critical section (before bumped=True)
+                    #     MUST be deferred until publication completes and then cleanly roll back 2->1 (rc=130)!
+                    cfg_lock_f = cond_dir / "config.lock"
+                    with open(cfg_lock_f, "a+", encoding="utf-8") as lock_fh:
+                        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+                        proc_sig = subprocess.Popen(
+                            [str(TMUX_SH), "rotate-coordinator", "--repo", str(repo), "--exec-cmd", "sleep 30"],
+                            env=clean_env(tmux_tmp, CONDUCTOR_EPOCH="1"),
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                        )
+                        try:
+                            # Wait until the inline handoff Python child (args contain rotate-payload.) is blocked on config.lock
+                            dl_h = time.monotonic() + 8.0
+                            py_pid = None
+                            while time.monotonic() < dl_h:
+                                ps_out = subprocess.check_output(["ps", "-o", "pid=,ppid=,args="], text=True)
+                                for ln in ps_out.splitlines():
+                                    parts = ln.strip().split(None, 2)
+                                    if (
+                                        len(parts) == 3
+                                        and int(parts[1]) == proc_sig.pid
+                                        and "rotate-payload." in parts[2]
+                                    ):
+                                        py_pid = int(parts[0])
+                                        break
+                                if py_pid is not None:
+                                    break
+                                time.sleep(0.05)
+                            self.assertIsNotNone(py_pid, "rotate-coordinator inline Python handoff never reached config.lock")
+                            time.sleep(0.2)
+                            os.kill(py_pid, signal.SIGTERM)
+                            time.sleep(0.15)
+                        finally:
+                            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+                        out_sig, err_sig = proc_sig.communicate(timeout=10)
+                    self.assertEqual(proc_sig.returncode, 130, f"stdout={out_sig} stderr={err_sig}")
+                    self.assertIn("rolled back coordinator_epoch=1", err_sig)
+                    self.assertEqual(
+                        json.loads(cfg_f.read_text(encoding="utf-8"))["coordinator_epoch"],
+                        1,
+                        "deferred SIGTERM during bump critical section did not roll back 2->1",
+                    )
+                    self.assertEqual(list(cond_dir.glob("rotate-payload.*")), [])
+                    self.assertEqual(list(cond_dir.glob("rotate-helper.*")), [])
+
+                    # 5c. Signal arriving AFTER tmux run-shell -b succeeds MUST NOT roll back or delete helper/payload!
+                    sig_after_bin = td_path / "sig_after_tmux_bin"
+                    sig_after_bin.mkdir()
+                    sig_after_shim = sig_after_bin / "tmux"
+                    sig_after_shim.write_text(
+                        f"#!/usr/bin/env bash\n"
+                        f"if [[ \"${{1:-}}\" == \"run-shell\" ]]; then\n"
+                        f"  {shlex.quote(real_tmux)} \"$@\"\n"
+                        f"  rc=$?\n"
+                        f"  kill -TERM \"$PPID\" 2>/dev/null || true\n"
+                        f"  exit $rc\n"
+                        f"fi\n"
+                        f"exec {shlex.quote(real_tmux)} \"$@\"\n",
+                        encoding="utf-8",
+                    )
+                    sig_after_shim.chmod(0o755)
+                    post_sig_marker = td_path / "post_sig_rotated.txt"
+                    env_post_sig = clean_env(
+                        tmux_tmp,
+                        CONDUCTOR_EPOCH="1",
+                        PATH=f"{sig_after_bin}:{env['PATH']}",
+                    )
+                    r_post_sig = subprocess.run(
+                        [
+                            str(TMUX_SH), "rotate-coordinator", "--repo", str(repo),
+                            "--exec-cmd", f"printf 'POST_SIG_EPOCH=%s\\n' \"$CONDUCTOR_EPOCH\" > '{post_sig_marker}'; sleep 30",
+                        ],
+                        env=env_post_sig, capture_output=True, text=True,
+                    )
+                    self.assertEqual(r_post_sig.returncode, 0, r_post_sig.stdout + r_post_sig.stderr)
+                    self.assertIn("ROTATE_SCHEDULED", r_post_sig.stdout)
+                    dl_ps = time.monotonic() + 8.0
+                    while time.monotonic() < dl_ps and not post_sig_marker.exists():
+                        time.sleep(0.1)
+                    self.assertTrue(post_sig_marker.exists(), "post-schedule signal broke scheduled rotation")
+                    self.assertEqual(post_sig_marker.read_text(encoding="utf-8").strip(), "POST_SIG_EPOCH=2")
+                    self.assertEqual(
+                        json.loads(cfg_f.read_text(encoding="utf-8"))["coordinator_epoch"],
+                        2,
+                        "post-schedule signal erroneously rolled back coordinator_epoch 2->1",
+                    )
+
+                    # 6. Shared F_RDLCK reader on watch.lock MUST NOT be accepted as exclusive write-lock owner!
+                    rd_lock_file = td_path / "rdlock_probe.lock"
+                    rd_lock_file.write_text("0\n", encoding="utf-8")
+                    rd_ready = td_path / "rdlock_ready"
+                    rd_holder = subprocess.Popen(
+                        [
+                            sys.executable, "-c",
+                            "import fcntl, pathlib, sys, time; "
+                            "fh = open(sys.argv[1], 'r+'); "
+                            "fcntl.lockf(fh.fileno(), fcntl.LOCK_SH); "
+                            "pathlib.Path(sys.argv[2]).write_text('ok'); "
+                            "time.sleep(30)",
+                            str(rd_lock_file), str(rd_ready),
+                        ],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    )
+                    try:
+                        dl_rd = time.monotonic() + 5.0
+                        while time.monotonic() < dl_rd and not rd_ready.exists():
+                            time.sleep(0.05)
+                        self.assertTrue(rd_ready.exists())
+                        wl_mod = load_watch_module()
+                        self.assertIsNone(
+                            wl_mod._get_posix_write_lock_owner(rd_lock_file),
+                            "shared F_RDLCK reader must NEVER be reported as exclusive F_WRLCK owner",
+                        )
+                    finally:
+                        rd_holder.terminate()
+                        try:
+                            rd_holder.wait(timeout=3)
+                        except subprocess.TimeoutExpired:
+                            rd_holder.kill()
+                            rd_holder.wait()
                 finally:
                     subprocess.run(["tmux", "kill-server"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 

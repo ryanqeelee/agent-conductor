@@ -24,6 +24,7 @@ import platform
 import re
 import select
 import shutil
+import signal
 import struct
 import subprocess
 import sys
@@ -947,6 +948,73 @@ def format_events(
     return "\n".join(lines)
 
 
+def _get_posix_write_lock_owner(lock_file: Path) -> int | None:
+    """Query kernel F_GETLK for the exact PID holding the exclusive POSIX record lock on `lock_file`.
+
+    Unlike open-FD inspection (lsof / /proc/<pid>/fd), F_GETLK directly returns the kernel's
+    exclusive lock owner PID, defeating non-owner processes that merely have `lock_file` open.
+    """
+    try:
+        with open(lock_file, "r+", encoding="utf-8") as probe:
+            if sys.platform == "darwin":
+                # macOS struct flock: off_t l_start(8), off_t l_len(8), pid_t l_pid(4), short l_type(2), short l_whence(2)
+                req = struct.pack("@qqihh", 0, 0, 0, fcntl.F_WRLCK, os.SEEK_SET)
+                res = fcntl.fcntl(probe.fileno(), fcntl.F_GETLK, req)
+                _start, _len, l_pid, l_type, _whence = struct.unpack("@qqihh", res)
+                if l_type == fcntl.F_WRLCK and l_pid > 0:
+                    return int(l_pid)
+                return None
+            # Linux/POSIX struct flock: short l_type, short l_whence, off_t l_start, off_t l_len, pid_t l_pid
+            fmt = "@hhlli"
+            req = struct.pack(fmt, fcntl.F_WRLCK, os.SEEK_SET, 0, 0, 0) + b"\x00" * 16
+            res = fcntl.fcntl(probe.fileno(), fcntl.F_GETLK, req)
+            l_type, _whence, _start, _len, l_pid = struct.unpack(fmt, res[: struct.calcsize(fmt)])
+            if l_type == fcntl.F_WRLCK and l_pid > 0:
+                return int(l_pid)
+            return None
+    except OSError:
+        return None
+
+
+def _verify_pid_owns_lock(pid: int, lock_file: Path) -> bool:
+    """Prove via kernel F_GETLK that `pid` is the exclusive lock holder of `lock_file`."""
+    owner_pid = _get_posix_write_lock_owner(lock_file)
+    return owner_pid is not None and owner_pid == pid
+
+
+def _acquire_watch_lock(fd: int) -> None:
+    """Acquire exclusive watcher lock with kernel-queryable POSIX record lock ownership.
+
+    On macOS (XNU), POSIX `lockf` (F_SETLK) already interacts with `flock` (so calling both
+    on the same FD raises EAGAIN). On Linux they are independent tables, so acquire both so
+    `flock`-based probes (state-ledger.sh) AND `F_GETLK` owner queries both see the lock.
+    """
+    fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    if sys.platform != "darwin":
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            fcntl.lockf(fd, fcntl.LOCK_UN)
+            raise
+
+
+def _is_flock_free(lock_file: Path) -> bool:
+    if not lock_file.is_file():
+        return True
+    try:
+        with open(lock_file, "r+", encoding="utf-8") as lf:
+            try:
+                _acquire_watch_lock(lf.fileno())
+                if sys.platform != "darwin":
+                    fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+                fcntl.lockf(lf.fileno(), fcntl.LOCK_UN)
+                return True
+            except BlockingIOError:
+                return False
+    except OSError:
+        return False
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Cross-platform zero-token watcher for conductor lanes.")
     ap.add_argument("--repo", default=".", help="Repo/base directory for relative --watch globs")
@@ -963,6 +1031,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--lock-file", default="", help="Single-instance lock path (default: <git-common-dir>/conductor/watch.lock)")
     ap.add_argument("--timeout", type=float, default=0.0, help="Optional max wall-clock seconds before returning NO_EVENTS (0 = forever)")
     ap.add_argument("--once", action="store_true", help="Check once immediately and exit")
+    ap.add_argument("--stop", action="store_true", help="Stop any live watcher holding watch.lock cleanly by exact PID (preserves watch-state.json)")
     ap.add_argument("--init-cursor", action="store_true", help="Record current file snapshot as baseline (under watch lock) and exit")
     ap.add_argument("--reset-tmux-fps", action="store_true", help="Clear stored seen_tmux_fps before evaluating (recommended after session renames/cutovers)")
     ap.add_argument("--json", action="store_true", help="Emit events as JSON")
@@ -990,6 +1059,81 @@ def main(argv: list[str] | None = None) -> int:
     state_file = Path(args.state_file) if args.state_file else (default_dir / "watch-state.json")
     lock_file = Path(args.lock_file) if args.lock_file else (default_dir / "watch.lock")
     lock_file.parent.mkdir(parents=True, exist_ok=True)
+
+    if args.stop:
+        if not lock_file.is_file():
+            print("WATCHER_NOT_RUNNING")
+            return 0
+        # Probe flock; if held, briefly allow a freshly-spawned holder up to 0.5s to flush its pid line.
+        raw_lock = ""
+        m_pid = None
+        read_deadline = time.monotonic() + 0.5
+        while True:
+            try:
+                with open(lock_file, "r+", encoding="utf-8") as lf:
+                    try:
+                        _acquire_watch_lock(lf.fileno())
+                        if sys.platform != "darwin":
+                            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+                        fcntl.lockf(lf.fileno(), fcntl.LOCK_UN)
+                        print("WATCHER_NOT_RUNNING")
+                        return 0
+                    except BlockingIOError:
+                        lf.seek(0)
+                        raw_lock = lf.read().strip()
+            except OSError as exc:
+                sys.stderr.write(f"ERROR: cannot inspect lock file {lock_file}: {exc}\n")
+                return 2
+            m_pid = re.search(r"\bpid=(\d+)\b", raw_lock) or re.search(r"^\s*(\d+)\s*$", raw_lock)
+            if m_pid or time.monotonic() >= read_deadline:
+                break
+            time.sleep(0.02)
+        if not m_pid:
+            if _is_flock_free(lock_file):
+                print("WATCHER_NOT_RUNNING")
+                return 0
+            sys.stderr.write(f"ERROR: lock file {lock_file} is held but contains no pid ({raw_lock[:80]!r})\n")
+            return 2
+        pid = int(m_pid.group(1))
+        try:
+            ps_out = subprocess.check_output(
+                ["ps", "-p", str(pid), "-o", "command="], text=True, stderr=subprocess.DEVNULL
+            ).strip()
+        except Exception:
+            if _is_flock_free(lock_file):
+                print(f"WATCHER_NOT_RUNNING stale_pid={pid}")
+                return 0
+            sys.stderr.write(
+                f"ERROR: lock file {lock_file} is still held, but recorded pid={pid} is not inspectable; failing closed\n"
+            )
+            return 2
+        if "watch-lanes.py" not in ps_out:
+            sys.stderr.write(f"ERROR: lock PID {pid} is not watch-lanes.py ({ps_out[:80]}); refusing to signal\n")
+            return 2
+        if not _verify_pid_owns_lock(pid, lock_file):
+            if _is_flock_free(lock_file):
+                print(f"WATCHER_NOT_RUNNING pid={pid}")
+                return 0
+            sys.stderr.write(
+                f"ERROR: lock PID {pid} does not hold an open descriptor on {lock_file}; refusing to signal\n"
+            )
+            return 2
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            if _is_flock_free(lock_file):
+                print(f"WATCHER_STOPPED pid={pid}")
+                return 0
+            sys.stderr.write(f"ERROR: pid={pid} vanished yet {lock_file} remains locked\n")
+            return 2
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            if _is_flock_free(lock_file):
+                print(f"WATCHER_STOPPED pid={pid}")
+                return 0
+            time.sleep(0.05)
+        sys.stderr.write(f"ERROR: watcher pid={pid} did not release {lock_file} within 3s after SIGTERM\n")
+        return 1
 
     cfg: dict[str, Any] = {}
     if common_dir is not None:
@@ -1037,15 +1181,22 @@ def main(argv: list[str] | None = None) -> int:
                     discovered.append(s)
         return explicit_sessions, discovered
 
-    with open(lock_file, "w", encoding="utf-8") as lf:
+    with open(lock_file, "a+", encoding="utf-8") as lf:
         try:
-            fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            _acquire_watch_lock(lf.fileno())
         except BlockingIOError:
+            lf.seek(0)
+            holder = lf.read().strip()
             if args.init_cursor:
-                sys.stderr.write("ERROR: WATCHER_ALREADY_RUNNING; stop live watcher before --init-cursor\n")
+                sys.stderr.write(f"ERROR: WATCHER_ALREADY_RUNNING ({holder or 'unknown'}); stop live watcher before --init-cursor\n")
                 return 2
-            print("WATCHER_ALREADY_RUNNING")
-            return 0
+            print(f"WATCHER_ALREADY_RUNNING {holder}".strip())
+            return 73
+        lf.seek(0)
+        lf.truncate()
+        lf.write(f"pid={os.getpid()} started={int(time.time())}\n")
+        lf.flush()
+        os.fsync(lf.fileno())
 
         if args.init_cursor:
             st = load_json_file(state_file)
@@ -1087,7 +1238,16 @@ def main(argv: list[str] | None = None) -> int:
         else:
             watch_nodes = []
 
-        def evaluate() -> tuple[list[dict[str, Any]], list[dict[str, str]], str, list[Path]]:
+        stop_requested = False
+
+        def _handle_stop(_signum: int, _frame: Any) -> None:
+            nonlocal stop_requested
+            stop_requested = True
+
+        signal.signal(signal.SIGTERM, _handle_stop)
+        signal.signal(signal.SIGINT, _handle_stop)
+
+        def evaluate() -> tuple[list[dict[str, Any]], list[dict[str, str]], str, list[Path], Any]:
             if args.watch:
                 cur_files, cur_nodes = expand_watch_targets(base_dir, args.watch)
                 cur_snap = snapshot_files(cur_files)
@@ -1098,7 +1258,6 @@ def main(argv: list[str] | None = None) -> int:
                 f_events = []
 
             exp_s, disc_s = resolve_watch_sessions()
-            all_watched = exp_s + disc_s
             raw_alerts: list[dict[str, str]] = []
             if exp_s:
                 raw_alerts.extend(inspect_tmux_sessions(exp_s, alert_missing=True))
@@ -1126,45 +1285,78 @@ def main(argv: list[str] | None = None) -> int:
             if chk == "NO_EVENTS":
                 chk = ""
 
-            if f_events or t_alerts or chk or cleared_seen:
-                # Preserve existing file cursor when running tmux-only (args.watch empty)!
-                if cur_snap is not None and (f_events or t_alerts or chk):
-                    state["files"] = cur_snap
-                for a in t_alerts:
-                    seen_tmux[a["session"]] = a["fingerprint"]
-                state["seen_tmux_fps"] = seen_tmux
-                save_json_file(state_file, state)
-            return f_events, t_alerts, chk, cur_nodes
+            has_events = bool(f_events or t_alerts or chk)
 
-        f_ev, t_al, chk_out, cur_nodes = evaluate()
+            def commit_cursor() -> None:
+                if has_events or cleared_seen:
+                    # Preserve existing file cursor when running tmux-only (args.watch empty)!
+                    if cur_snap is not None and has_events:
+                        state["files"] = cur_snap
+                    for a in t_alerts:
+                        seen_tmux[a["session"]] = a["fingerprint"]
+                    state["seen_tmux_fps"] = seen_tmux
+                    save_json_file(state_file, state)
+
+            return f_events, t_alerts, chk, cur_nodes, commit_cursor
+
+        f_ev, t_al, chk_out, cur_nodes, commit_cursor = evaluate()
         if f_ev or t_al or chk_out:
-            print(format_events(f_ev, t_al, chk_out, args.json))
+            # Emit and flush BEFORE persisting cursor so cooperative SIGTERM can never lose a wakeup!
+            print(format_events(f_ev, t_al, chk_out, args.json), flush=True)
+            commit_cursor()
             return 0
-        if args.once:
-            print("NO_EVENTS")
+        commit_cursor()
+        if args.once or stop_requested:
+            if not stop_requested:
+                print("NO_EVENTS", flush=True)
             return 0
 
         watcher = make_watcher(args.backend, args.poll_interval)
         watcher.set_paths(cur_nodes)
         deadline = (time.monotonic() + args.timeout) if args.timeout > 0 else None
         poll_tmux = bool(explicit_sessions or args.from_config)
+        eval_period = args.tmux_interval if (poll_tmux or args.check_cmd) else 60.0
+        next_eval = time.monotonic() + eval_period
         try:
-            while True:
-                wait_s = args.tmux_interval if poll_tmux else 60.0
+            while not stop_requested:
+                now = time.monotonic()
                 if deadline is not None:
-                    rem = deadline - time.monotonic()
-                    if rem <= 0:
-                        print("NO_EVENTS")
+                    rem_dl = deadline - now
+                    if rem_dl <= 0:
+                        print("NO_EVENTS", flush=True)
                         return 0
-                    wait_s = min(wait_s, rem)
-                got_fs = watcher.wait(wait_s)
+                else:
+                    rem_dl = None
+                rem_eval = max(0.0, next_eval - now)
+                wait_s = rem_eval if rem_dl is None else min(rem_eval, rem_dl)
+                # Cap individual sleep slice so cooperative SIGTERM returns promptly on all backends,
+                # without running evaluate() faster than eval_period unless a filesystem event arrives.
+                slice_cap = 0.5 if args.backend == "poll" else 1.0
+                wait_s = min(wait_s, slice_cap)
+                if wait_s > 0:
+                    try:
+                        got_fs = watcher.wait(wait_s)
+                    except InterruptedError:
+                        got_fs = False
+                else:
+                    got_fs = False
+                if stop_requested:
+                    return 0
+                if not got_fs and time.monotonic() < next_eval:
+                    continue
                 if got_fs and args.coalesce > 0:
                     time.sleep(args.coalesce)
-                f_ev, t_al, chk_out, new_nodes = evaluate()
+                f_ev, t_al, chk_out, new_nodes, commit_cursor = evaluate()
+                next_eval = time.monotonic() + eval_period
                 if f_ev or t_al or chk_out:
-                    print(format_events(f_ev, t_al, chk_out, args.json))
+                    print(format_events(f_ev, t_al, chk_out, args.json), flush=True)
+                    commit_cursor()
+                    return 0
+                commit_cursor()
+                if stop_requested:
                     return 0
                 watcher.set_paths(new_nodes)
+            return 0
         finally:
             watcher.close()
 

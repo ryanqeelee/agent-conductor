@@ -51,7 +51,15 @@ class TestReviewRunner(unittest.TestCase):
 
     def clean_env(self, **extra: str) -> dict[str, str]:
         env = dict(os.environ)
-        env.pop("ORCHESTRATOR_DEPTH", None)
+        for k in (
+            "ORCHESTRATOR_DEPTH",
+            "CONDUCTOR_EPOCH",
+            "CONDUCTOR_EPOCH_SCOPE",
+            "ANTIGRAVITY_CONVERSATION_ID",
+            "ANTIGRAVITY_LS_ADDRESS",
+            "ANTIGRAVITY_CSRF_TOKEN",
+        ):
+            env.pop(k, None)
         env.update(extra)
         return env
 
@@ -432,6 +440,42 @@ print(json.dumps({{"result": "VERDICT: PASS"}}))
         meta2 = json.loads((self.tmp / "trip_dirty.md.meta.json").read_text(encoding="utf-8"))
         self.assertEqual(meta2["execution_status"], "READONLY_VIOLATION")
 
+        # 3. Subdirectory --cwd MUST still catch staged-only mutations in a sibling directory
+        #    even when porcelain status (MM) and worktree content hash stay identical!
+        sub_dir = self.repo / "sub"
+        sib_dir = self.repo / "sibling"
+        sub_dir.mkdir()
+        sib_dir.mkdir()
+        sib_file = sib_dir / "foo.txt"
+        sib_file.write_text("base\n", encoding="utf-8")
+        (sub_dir / "keep.txt").write_text("ok\n", encoding="utf-8")
+        subprocess.run(["git", "add", "sub/keep.txt", "sibling/foo.txt"], cwd=self.repo, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "add sub and sibling"], cwd=self.repo, check=True)
+        # Put sibling/foo.txt into MM state (staged-v1 in index, wt-keep in working tree)
+        sib_file.write_text("staged-v1\n", encoding="utf-8")
+        subprocess.run(["git", "add", "sibling/foo.txt"], cwd=self.repo, check=True)
+        sib_file.write_text("wt-keep\n", encoding="utf-8")
+        mut_stage_stub = make_stub(
+            self.tmp / "mut_stage_stub.py",
+            f"""import json, pathlib, subprocess
+repo = pathlib.Path({str(self.repo)!r})
+sib = repo / "sibling" / "foo.txt"
+sib.write_text("staged-v2\\n", encoding="utf-8")
+subprocess.run(["git", "-C", str(repo), "add", "sibling/foo.txt"], check=True)
+sib.write_text("wt-keep\\n", encoding="utf-8")
+print(json.dumps({{"result": "VERDICT: PASS"}}))
+""",
+        )
+        out3 = self.tmp / "trip_subdir_stage.md"
+        res3 = subprocess.run(
+            [str(WRAPPER), "--vendor", "agy", "--model", "gemini-4-neon", "--cwd", str(sub_dir), "--prompt", str(self.prompt), "--out", str(out3), "--cli-bin", str(mut_stage_stub)],
+            env=self.clean_env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        self.assertEqual(res3.returncode, 78, res3.stderr)
+        self.assertFalse(out3.exists())
+        meta3 = json.loads((self.tmp / "trip_subdir_stage.md.meta.json").read_text(encoding="utf-8"))
+        self.assertEqual(meta3["execution_status"], "READONLY_VIOLATION")
+
     def test_positive_vendor_model_validation_and_fallback_enforcement(self) -> None:
         stub = make_stub(self.tmp / "noop_stub.py", 'import json; print(json.dumps({"result":"VERDICT: PASS"}))\n')
         bad_cases = [
@@ -713,6 +757,219 @@ print(json.dumps({"type": "thread.started", "thread_id": "t1"}))
         diff_sidecar = (self.tmp / "bindiff.md.diff").read_text(encoding="utf-8")
         self.assertIn("latin1.txt", diff_sidecar)
         self.assertIn("\ufffd", diff_sidecar)
+
+    def test_agy_flag_oversized_spill_raw_sidecar_and_epoch_fence(self) -> None:
+        # 1. agy passes -p=<payload> (not stdin) and includes read-only tool constraint
+        agy_stub = make_stub(
+            self.tmp / "agy_stub.py",
+            """
+import json, os, sys
+for secret_var in ("CONDUCTOR_EPOCH", "CONDUCTOR_EPOCH_SCOPE", "ANTIGRAVITY_CSRF_TOKEN", "ANTIGRAVITY_LS_ADDRESS", "ANTIGRAVITY_CONVERSATION_ID"):
+    assert os.environ.get(secret_var) in (None, ""), f"{secret_var} leaked into leaf reviewer!"
+p_args = [a for a in sys.argv[1:] if a.startswith("-p=")]
+assert len(p_args) == 1, f"expected -p= arg: {sys.argv}"
+assert "Use ONLY `read_file`" in p_args[0] or "Read and follow the complete review instructions" in p_args[0], p_args[0][:200]
+assert sys.stdin.read() == "", "agy must receive empty stdin"
+print(json.dumps({"response": "VERDICT: PASS\\nLooks good."}))
+""",
+        )
+        out_agy = self.tmp / "agy_ok.md"
+        r_agy = subprocess.run(
+            [
+                str(WRAPPER), "--vendor", "agy", "--model", "gemini-4-carbon",
+                "--cwd", str(self.repo), "--prompt", str(self.prompt), "--out", str(out_agy),
+                "--cli-bin", str(agy_stub),
+            ],
+            env=self.clean_env(
+                ANTIGRAVITY_CSRF_TOKEN="tok-secret",
+                ANTIGRAVITY_LS_ADDRESS="127.0.0.1:1",
+                ANTIGRAVITY_CONVERSATION_ID="conv-123",
+            ),
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        self.assertEqual(r_agy.returncode, 0, r_agy.stderr)
+        self.assertIn("VERDICT: PASS", out_agy.read_text(encoding="utf-8"))
+
+        # 2. Oversized agy prompt (>96 KB) spills to private --add-dir prompt_pack/prompt.md instead of blowing MAX_ARG_STRLEN!
+        big_prompt = self.tmp / "big_prompt.md"
+        big_prompt.write_text("Review:\n" + ("X" * 100_000) + "\n", encoding="utf-8")
+        agy_big_stub = make_stub(
+            self.tmp / "agy_big_stub.py",
+            """
+import json, pathlib, sys
+p_args = [a for a in sys.argv[1:] if a.startswith("-p=")]
+assert len(p_args) == 1 and len(p_args[0]) < 1000, f"oversized prompt not spilled: len={len(p_args[0])}"
+assert "Use ONLY `read_file`" in p_args[0], f"spill stub dropped read-only constraint: {p_args[0]}"
+assert "--add-dir" in sys.argv
+add_dir = pathlib.Path(sys.argv[sys.argv.index("--add-dir") + 1])
+spilled = add_dir / "prompt.md"
+assert spilled.is_file() and len(spilled.read_text(encoding="utf-8")) > 100_000
+print(json.dumps({"response": "VERDICT: PASS\\nBig prompt ok."}))
+""",
+        )
+        out_big = self.tmp / "agy_big.md"
+        r_big = subprocess.run(
+            [
+                str(WRAPPER), "--vendor", "agy", "--model", "gemini-4-carbon",
+                "--cwd", str(self.repo), "--prompt", str(big_prompt), "--out", str(out_big),
+                "--cli-bin", str(agy_big_stub),
+            ],
+            env=self.clean_env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        self.assertEqual(r_big.returncode, 0, r_big.stderr)
+
+        # 3. Malformed verdict writes <out>.raw.md, rejects symlink/collision, and --overwrite clears stale .raw.md!
+        bad_v_stub = make_stub(
+            self.tmp / "bad_v_stub.py",
+            'import json; print(json.dumps({"result": "Missing verdict line completely."}))\n',
+        )
+        pass_stub = make_stub(
+            self.tmp / "pass_v_stub.py",
+            'import json; print(json.dumps({"result": "VERDICT: PASS\\nFixed."}))\n',
+        )
+        raw_out = self.tmp / "raw_case.md"
+        raw_sidecar = self.tmp / "raw_case.md.raw.md"
+        r_mal = subprocess.run(
+            [
+                str(WRAPPER), "--vendor", "claude", "--model", "claude-fable-5-2",
+                "--cwd", str(self.repo), "--prompt", str(self.prompt), "--out", str(raw_out),
+                "--cli-bin", str(bad_v_stub),
+            ],
+            env=self.clean_env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        self.assertEqual(r_mal.returncode, 65)
+        self.assertFalse(raw_out.exists())
+        self.assertTrue(raw_sidecar.is_file())
+        self.assertIn("Missing verdict line completely", raw_sidecar.read_text(encoding="utf-8"))
+        mal_meta = json.loads((self.tmp / "raw_case.md.meta.json").read_text(encoding="utf-8"))
+        self.assertEqual(mal_meta.get("raw_file"), str(raw_sidecar.resolve()))
+
+        # Rerunning with --overwrite and passing stub MUST clear stale .raw.md!
+        r_fix = subprocess.run(
+            [
+                str(WRAPPER), "--vendor", "claude", "--model", "claude-fable-5-2",
+                "--cwd", str(self.repo), "--prompt", str(self.prompt), "--out", str(raw_out),
+                "--overwrite", "--cli-bin", str(pass_stub),
+            ],
+            env=self.clean_env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        self.assertEqual(r_fix.returncode, 0, r_fix.stderr)
+        self.assertFalse(raw_sidecar.exists(), "stale .raw.md survived passing --overwrite rerun!")
+
+        # Symlink at .raw.md MUST be refused (rc=2)
+        sym_out = self.tmp / "sym_raw.md"
+        (self.tmp / "sym_raw.md.raw.md").symlink_to(self.repo / "app.txt")
+        r_sym = subprocess.run(
+            [
+                str(WRAPPER), "--vendor", "claude", "--model", "claude-fable-5-2",
+                "--cwd", str(self.repo), "--prompt", str(self.prompt), "--out", str(sym_out),
+                "--overwrite", "--cli-bin", str(pass_stub),
+            ],
+            env=self.clean_env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        self.assertEqual(r_sym.returncode, 2, r_sym.stderr)
+        self.assertIn("symlink", r_sym.stderr)
+
+        # 4. Unconfigured repo without config.json is NOT false-blocked by an unrelated repo's CONDUCTOR_EPOCH,
+        #    while a configured repo with a newer coordinator_epoch fails closed with rc=77!
+        r_unconf = subprocess.run(
+            [
+                str(WRAPPER), "--vendor", "claude", "--model", "claude-fable-5-2",
+                "--cwd", str(self.repo), "--prompt", str(self.prompt), "--out", str(self.tmp / "ep_unconf.md"),
+                "--cli-bin", str(pass_stub),
+            ],
+            env=self.clean_env(CONDUCTOR_EPOCH="4"), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        self.assertEqual(r_unconf.returncode, 0, r_unconf.stderr)
+
+        cfg_p = self.repo / ".git" / "conductor" / "config.json"
+        cfg_p.parent.mkdir(parents=True, exist_ok=True)
+        cfg_p.write_text(json.dumps({"protocol_version": 2, "project_slug": "demo", "coordinator_epoch": 2}) + "\n", encoding="utf-8")
+        r_ep = subprocess.run(
+            [
+                str(WRAPPER), "--vendor", "claude", "--model", "claude-fable-5-2",
+                "--cwd", str(self.repo), "--prompt", str(self.prompt), "--out", str(self.tmp / "ep.md"),
+                "--cli-bin", str(pass_stub),
+            ],
+            env=self.clean_env(CONDUCTOR_EPOCH="1"), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        self.assertEqual(r_ep.returncode, 77, r_ep.stderr)
+
+        # 5. Concurrent review startup: lock creation, flock, and stale-lock pruning are serialized
+        #    under config.lock so neither runner can unlink its sibling's active lock before flock!
+        gate_file = self.tmp / "conc_release.gate"
+        slow_stub = make_stub(
+            self.tmp / "claude_slow_concurrent.py",
+            f"""
+import json, pathlib, time
+gate = pathlib.Path({str(gate_file)!r})
+deadline = time.monotonic() + 10.0
+while time.monotonic() < deadline and not gate.exists():
+    time.sleep(0.05)
+print(json.dumps({{"type": "result", "result": "VERDICT: PASS\\n\\nConcurrent ok.", "session_id": "s-conc"}}))
+""",
+        )
+        ar_dir = self.repo / ".git" / "conductor" / "active-reviews"
+        ar_dir.mkdir(parents=True, exist_ok=True)
+        stale_f = ar_dir / "stale-dead.lock"
+        stale_f.write_text("pid=999999\n", encoding="utf-8")
+        p1 = subprocess.Popen(
+            [
+                str(WRAPPER), "--vendor", "claude", "--model", "claude-fable-5-2",
+                "--cwd", str(self.repo), "--prompt", str(self.prompt), "--out", str(self.tmp / "conc1.md"),
+                "--cli-bin", str(slow_stub),
+            ],
+            env=self.clean_env(CONDUCTOR_EPOCH="2"), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        p2 = subprocess.Popen(
+            [
+                str(WRAPPER), "--vendor", "claude", "--model", "claude-fable-5-2",
+                "--cwd", str(self.repo), "--prompt", str(self.prompt), "--out", str(self.tmp / "conc2.md"),
+                "--cli-bin", str(slow_stub),
+            ],
+            env=self.clean_env(CONDUCTOR_EPOCH="2"), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            sys.path.insert(0, str(SKILL_DIR / "scripts"))
+            import conductor_lib as cl
+            seen_both = False
+            dl = time.monotonic() + 8.0
+            while time.monotonic() < dl:
+                ops = cl.probe_active_operations(self.repo / ".git")
+                if len([o for o in ops if o.startswith("ACTIVE_REVIEW_RUNNING:")]) >= 2:
+                    seen_both = True
+                    break
+                time.sleep(0.05)
+            self.assertTrue(seen_both, "expected both concurrent reviews to hold visible active-review locks simultaneously")
+            self.assertFalse(stale_f.exists(), "stale unlocked lock should have been pruned cleanly under config.lock")
+        finally:
+            gate_file.write_text("go\n", encoding="utf-8")
+            o1, e1 = p1.communicate(timeout=15)
+            o2, e2 = p2.communicate(timeout=15)
+        self.assertEqual(p1.returncode, 0, o1 + e1)
+        self.assertEqual(p2.returncode, 0, o2 + e2)
+        self.assertIn("stale CONDUCTOR_EPOCH", r_ep.stderr)
+        # Gen-0 unset CONDUCTOR_EPOCH on rotated repo MUST also be fenced (rc=77)
+        r_gen0 = subprocess.run(
+            [
+                str(WRAPPER), "--vendor", "claude", "--model", "claude-fable-5-2",
+                "--cwd", str(self.repo), "--prompt", str(self.prompt), "--out", str(self.tmp / "ep0.md"),
+                "--cli-bin", str(pass_stub),
+            ],
+            env=self.clean_env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        self.assertEqual(r_gen0.returncode, 77, r_gen0.stderr)
+        # Unrelated CONDUCTOR_EPOCH_SCOPE passes
+        r_other_scope = subprocess.run(
+            [
+                str(WRAPPER), "--vendor", "claude", "--model", "claude-fable-5-2",
+                "--cwd", str(self.repo), "--prompt", str(self.prompt), "--out", str(self.tmp / "ep_other.md"),
+                "--cli-bin", str(pass_stub),
+            ],
+            env=self.clean_env(CONDUCTOR_EPOCH="1", CONDUCTOR_EPOCH_SCOPE="0000000000000000"),
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        self.assertEqual(r_other_scope.returncode, 0, r_other_scope.stderr)
 
 
 if __name__ == "__main__":

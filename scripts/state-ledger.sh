@@ -10,7 +10,8 @@
 #   init             [--repo <dir>] [--project <slug>] [--force]
 #   recite           [--repo <dir>] [--max-lines <N>]
 #   audit            [--repo <dir>] [--max-lines <N>] [--strict-pareto]
-#   checkpoint-check [--repo <dir>] [--max-lines <N>] [--strict-pareto]
+#   checkpoint-check [--repo <dir>] [--max-lines <N>] [--strict-pareto] [--rotate]
+#   rotation-status  [--repo <dir>] [--transcript <path>]
 #   status           [--repo <dir>] [--max-lines <N>]
 
 set -euo pipefail
@@ -86,7 +87,7 @@ PY
 }
 
 cmd="${1:-}"
-[[ -n "$cmd" ]] || die "usage: $0 <path|archive-path|init|recite|audit|checkpoint-check|status> [options]"
+[[ -n "$cmd" ]] || die "usage: $0 <path|archive-path|init|recite|audit|checkpoint-check|rotation-status|status> [options]"
 shift
 
 REPO="."
@@ -94,6 +95,8 @@ PROJECT=""
 FORCE=0
 MAX_LINES=120
 STRICT_PARETO=0
+ROTATE_CHECK=0
+TRANSCRIPT_PATH=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -102,8 +105,10 @@ while [[ $# -gt 0 ]]; do
     --force) FORCE=1; shift ;;
     --max-lines) MAX_LINES="${2:?missing --max-lines value}"; shift 2 ;;
     --strict-pareto) STRICT_PARETO=1; shift ;;
+    --rotate) ROTATE_CHECK=1; shift ;;
+    --transcript) TRANSCRIPT_PATH="${2:?missing --transcript value}"; shift 2 ;;
     -h|--help)
-      sed -n '2,14p' "$0"
+      sed -n '2,15p' "$0"
       exit 0
       ;;
     *) die "unknown argument: $1" ;;
@@ -131,6 +136,7 @@ case "$cmd" in
 
   init)
     check_recursion_depth
+    python3 -I -B "$SCRIPT_DIR/conductor_lib.py" check-epoch "$STATE_DIR/config.json" || exit $?
     mkdir -p "$STATE_DIR"
     if [[ -f "$STATE_FILE" && "$FORCE" -ne 1 ]]; then
       echo "EXISTS $STATE_FILE"
@@ -174,6 +180,11 @@ pareto_audit_at: NEVER
 - \`${DEF_BRANCH}\`: \`${SHORT_SHA}\` (initialized ${NOW_UTC})
 - Deployed / Live target: <status>
 - Latest benchmark / eval: <unverified>
+
+## 6. In-Flight & Re-arm
+- In-flight background tasks: none
+- Active tmux workers: none
+- Re-arm watcher: none
 EOF
     echo "INITIALIZED $STATE_FILE"
     ;;
@@ -193,11 +204,77 @@ EOF
     fi
     ;;
 
+  rotation-status)
+    python3 -I -B - "$TRANSCRIPT_PATH" <<'PY'
+import json, os, pathlib, sys
+
+tpath_arg = sys.argv[1].strip()
+conv_id = os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "").strip()
+candidates = []
+if tpath_arg:
+    candidates.append(pathlib.Path(tpath_arg))
+elif conv_id:
+    home = pathlib.Path.home()
+    candidates.extend([
+        home / ".gemini" / "antigravity-cli" / "brain" / conv_id / ".system_generated" / "logs" / "transcript.jsonl",
+        home / ".gemini" / "antigravity" / "brain" / conv_id / ".system_generated" / "logs" / "transcript.jsonl",
+    ])
+
+tfile = next((p for p in candidates if p.is_file()), None)
+if tfile is None:
+    print("ROTATION_STATUS=UNKNOWN compactions=0 lines=0 bytes=0 reason=no_transcript")
+    sys.exit(0)
+
+size_b = tfile.stat().st_size
+lines = 0
+compactions = 0
+last_compact_at = "NONE"
+with tfile.open("r", encoding="utf-8", errors="replace") as fh:
+    for ln in fh:
+        lines += 1
+        s = ln.strip()
+        if not s:
+            continue
+        is_compact = False
+        ts = ""
+        if s.startswith("{"):
+            try:
+                obj = json.loads(s)
+            except ValueError:
+                obj = None
+            if isinstance(obj, dict):
+                ev_type = str(obj.get("type", "")).upper()
+                ev_role = str(obj.get("role", "")).lower()
+                if ev_type in ("CHECKPOINT", "COMPACTION"):
+                    is_compact = True
+                    ts = str(obj.get("created_at") or "")
+                elif ev_type == "USER" or ev_role == "user":
+                    txt = str(obj.get("text") or obj.get("content") or "").lstrip()
+                    if txt.startswith("<CONTEXT_SUMMARY>"):
+                        is_compact = True
+                        ts = str(obj.get("created_at") or "")
+        elif s.startswith("<CONTEXT_SUMMARY>"):
+            is_compact = True
+        if is_compact:
+            compactions += 1
+            if ts:
+                last_compact_at = ts
+
+if compactions >= 2:
+    status = "ROTATE_NOW"
+elif compactions >= 1:
+    status = "ROTATE_SOON"
+else:
+    status = "OK"
+print(f"ROTATION_STATUS={status} compactions={compactions} last_compact_at={last_compact_at} lines={lines} bytes={size_b} path={tfile}")
+PY
+    ;;
+
   audit|checkpoint-check|status)
     read -r DEF_BRANCH DEF_SHA < <(default_branch_and_sha "$REPO")
     SLUG="$(read_slug "$COMMON_DIR" "$MAIN_ROOT")"
-    python3 -I -B - "$SCRIPT_DIR" "$cmd" "$STATE_FILE" "$ARCHIVE_FILE" "$COMMON_DIR" "$MAIN_ROOT" "$DEF_BRANCH" "$DEF_SHA" "$SLUG" "$MAX_LINES" "$STRICT_PARETO" "$WATCH_PY" <<'PY'
-import importlib.util, os, re, subprocess, sys, time
+    python3 -I -B - "$SCRIPT_DIR" "$cmd" "$STATE_FILE" "$ARCHIVE_FILE" "$COMMON_DIR" "$MAIN_ROOT" "$DEF_BRANCH" "$DEF_SHA" "$SLUG" "$MAX_LINES" "$STRICT_PARETO" "$WATCH_PY" "$ROTATE_CHECK" <<'PY'
+import fcntl, importlib.util, json, os, re, subprocess, sys, time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -205,8 +282,9 @@ script_dir = sys.argv[1]
 sys.path.insert(0, script_dir)
 import conductor_lib as cl
 
-mode, state_path_s, archive_path_s, common_dir_s, main_root_s, def_branch, def_sha, slug, max_lines_s, strict_pareto_s, watch_py_s = sys.argv[2:13]
+mode, state_path_s, archive_path_s, common_dir_s, main_root_s, def_branch, def_sha, slug, max_lines_s, strict_pareto_s, watch_py_s, rotate_check_s = sys.argv[2:14]
 strict_pareto = strict_pareto_s == "1"
+rotate_check = rotate_check_s == "1"
 state_path = Path(state_path_s)
 archive_path = Path(archive_path_s)
 common_dir = Path(common_dir_s)
@@ -221,8 +299,16 @@ cfg_path = common_dir / "conductor" / "config.json"
 try:
     cfg = cl.load_config(cfg_path, default_slug=slug, strict=True)
 except ValueError as exc:
+    if os.environ.get("CONDUCTOR_EPOCH", "").strip():
+        sys.stderr.write(f"BLOCKED: cannot verify CONDUCTOR_EPOCH: {exc}\n")
+        sys.exit(77)
     drifts.append(f"CONFIG_ERROR: {cl.sanitize_single_line(str(exc), 160)}")
     cfg = cl.default_config(slug)
+else:
+    ok_epoch, err_epoch = cl.check_epoch_fence(cfg_path)
+    if not ok_epoch:
+        sys.stderr.write(err_epoch + "\n")
+        sys.exit(77)
 
 slug = cl.sanitize_single_line(cfg.get("project_slug") or slug, 40)
 coord_session = cl.sanitize_single_line(cfg.get("coordinator_session") or f"conductor-{slug}", 64)
@@ -231,10 +317,12 @@ heavy_lock_cmd = cl.sanitize_single_line(cfg.get("heavy_lock_cmd") or "", 120)
 specialists = {cl.sanitize_single_line(str(x), 64) for x in (cfg.get("specialists") or []) if str(x).strip()}
 
 
-def run(cmd, cwd=None):
+def run(cmd, cwd=None, timeout=8):
     try:
-        r = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=8)
+        r = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout)
         return r.returncode, r.stdout.strip(), r.stderr.strip()
+    except FileNotFoundError as e:
+        return 127, "", str(e)
     except Exception as e:
         return 1, "", str(e)
 
@@ -395,19 +483,33 @@ else:
         if re.match(r"^\s*-\s+\*\*\[LEGACY\]", line):
             legacy_debt_lines += 1
 
-    # Check active repo-local .worktrees/* lanes are mentioned in ledger (by folder name or branch)
+    # Check active repo-local .worktrees/* lanes are mentioned in ledger (exact token boundary, not substring)
     for wt in owned_wts:
         tokens = [wt["name"]]
         if wt["branch"] and wt["branch"] != "(detached)":
             tokens.append(wt["branch"])
-        if not any(tok and tok in ledger_text for tok in tokens):
+        matched = False
+        for tok in tokens:
+            if tok and re.search(rf"(?<![A-Za-z0-9._-]){re.escape(tok)}(?![A-Za-z0-9._-])", ledger_text):
+                matched = True
+                break
+        if not matched:
             drifts.append(f"UNTRACKED_WORKTREE: {wt['name']} (branch={wt['branch']}, head={wt['head']})")
 
 # 3. Active project-scoped tmux sessions ONLY (exact membership via conductor_lib!)
-rc_t, tmux_out, _ = run(["tmux", "list-sessions", "-F", "#{session_name}"])
+rc_t, tmux_out, tmux_err = run(["tmux", "list-sessions", "-F", "#{session_name}"])
 tmux_sessions = []
 tmux_roles = {}
-if rc_t == 0 and tmux_out:
+err_l = tmux_err.lower()
+no_tmux_server = (
+    rc_t == 127
+    or "no server running" in err_l
+    or "no sessions" in err_l
+    or ("error connecting to" in err_l and "no such file or directory" in err_l)
+)
+if rc_t != 0 and not no_tmux_server:
+    drifts.append(f"TMUX_LIST_ERROR: {cl.sanitize_single_line(tmux_err or f'rc={rc_t}', 120)}")
+elif rc_t == 0 and tmux_out:
     all_sess = [s.strip() for s in tmux_out.splitlines() if s.strip()]
     for s in all_sess:
         coord_env = None
@@ -456,6 +558,43 @@ if existing_hlogs:
         cl.sanitize_single_line(ln, 140)
         for ln in chosen.read_text(encoding="utf-8", errors="replace").splitlines()[-5:]
     ]
+
+# 5. Rotation-specific fail-closed checks (evaluated BEFORE status & DRIFT_ITEMS output!)
+if mode == "checkpoint-check" and rotate_check:
+    lock_candidates = [common_dir / "conductor" / "watch.lock"]
+    rt_dir = main_root / ".runtime"
+    if rt_dir.is_dir():
+        lock_candidates.extend(sorted(rt_dir.glob("*/watch.lock")))
+    seen_locks = set()
+    for wl in lock_candidates:
+        if not wl.is_file():
+            continue
+        try:
+            wl_real = wl.resolve()
+        except OSError:
+            wl_real = wl
+        if wl_real in seen_locks:
+            continue
+        seen_locks.add(wl_real)
+        try:
+            with open(wl, "r+", encoding="utf-8") as lf:
+                try:
+                    fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+                except BlockingIOError:
+                    lf.seek(0)
+                    raw_wl = lf.read()
+                    mp = re.search(r"\bpid=(\d+)\b", raw_wl) or re.search(r"^\s*(\d+)\s*$", raw_wl)
+                    wpid = mp.group(1) if mp else "unknown"
+                    drifts.append(
+                        f"WATCHER_STILL_RUNNING: stop watch-lanes.py pid={wpid} (lock={wl}) via --stop before rotation"
+                    )
+        except OSError as exc:
+            drifts.append(f"WATCHER_LOCK_UNREADABLE: {wl}: {cl.sanitize_single_line(str(exc), 80)}")
+    if ledger_exists and not re.search(r"^##\s+6\.\s+In-Flight", ledger_text, re.M):
+        drifts.append("MISSING_INFLIGHT_SECTION: state.md must include `## 6. In-Flight & Re-arm` before rotation")
+    # Real active-review and merge-in-progress detection via shared kernel flock probe
+    drifts.extend(cl.probe_active_operations(common_dir))
 
 if not ledger_exists:
     status = "MISSING"
@@ -547,6 +686,41 @@ if mode == "status":
 
 print(f"LEDGER_STATUS={status}")
 print(f"PARETO_STATUS={pareto_status} LEGACY_DEBT_ITEMS={legacy_debt_lines}")
+rsi_home_env = os.environ.get("CONDUCTOR_RSI_HOME")
+rsi_home = (Path.home() / ".agents" / "rsi") if rsi_home_env is None else (Path(rsi_home_env) if rsi_home_env.strip() else None)
+rsi_py = (rsi_home / "rsi.py") if rsi_home is not None else None
+rsi_reg = (rsi_home / "registry.json") if rsi_home is not None else None
+if rsi_py is not None and rsi_reg is not None and rsi_py.is_file() and rsi_reg.is_file() and mode == "audit":
+    try:
+        reg_data = json.loads(rsi_reg.read_text(encoding="utf-8"))
+        matched_proj = next(
+            (
+                k
+                for k, v in (reg_data.get("projects") or {}).items()
+                if Path(str(v.get("path") if isinstance(v, dict) else v)).resolve() == main_root.resolve()
+            ),
+            None,
+        )
+    except Exception:
+        matched_proj = None
+    if matched_proj:
+        rc_rsi, out_rsi, _ = run([sys.executable, "-I", "-B", str(rsi_py), "should-run"], timeout=5)
+        if rc_rsi == 0 and out_rsi:
+            try:
+                rj = json.loads(out_rsi)
+                if isinstance(rj, dict) and rj.get("should_run") is True:
+                    raw_anoms = rj.get("anomalies")
+                    if isinstance(raw_anoms, list):
+                        anoms = ",".join(cl.sanitize_single_line(str(a), 80) for a in raw_anoms if a is not None) or "none"
+                    else:
+                        anoms = "none"
+                    raw_slices = rj.get("per_project_slices")
+                    slices_obj = raw_slices if isinstance(raw_slices, dict) else {}
+                    reason_s = cl.sanitize_single_line(str(rj.get("reason") or "unknown"), 60)
+                    slices_s = cl.sanitize_single_line(json.dumps(slices_obj, separators=(",", ":")), 120)
+                    print(f"RSI_STATUS=DUE reason={reason_s} slices={slices_s} anomalies={anoms}")
+            except Exception:
+                pass
 print(f"LEDGER_PATH={state_path}")
 print(
     f"LEDGER_LINES={line_count}/{max_lines} updated_at={updated_at or 'UNKNOWN'} "
@@ -577,9 +751,9 @@ if drifts:
 
 if mode == "checkpoint-check":
     if drifts or (strict_pareto and pareto_warnings):
-        print("CHECKPOINT_FAIL: fix all DRIFT_ITEMS (and PARETO_WARNINGS under --strict-pareto) before /compact or landing")
+        print("CHECKPOINT_FAIL: fix all DRIFT_ITEMS (and PARETO_WARNINGS under --strict-pareto) before /compact or rotation")
         sys.exit(1)
-    print("CHECKPOINT_OK: ledger is bounded and matches live ground truth; safe to /compact or hand off")
+    print("CHECKPOINT_OK: ledger is bounded and matches live ground truth; safe to /compact or rotate")
 elif strict_pareto and (drifts or pareto_warnings):
     print("STRICT_PARETO_FAIL: resolve PARETO_WARNINGS / DRIFT_ITEMS before continuing", file=sys.stderr)
     sys.exit(1)
@@ -587,6 +761,6 @@ PY
     ;;
 
   *)
-    die "unknown subcommand: $cmd (expected path|archive-path|init|recite|audit|checkpoint-check|status)"
+    die "unknown subcommand: $cmd (expected path|archive-path|init|recite|audit|checkpoint-check|rotation-status|status)"
     ;;
 esac

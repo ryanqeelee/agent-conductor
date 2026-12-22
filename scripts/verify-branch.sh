@@ -5,7 +5,7 @@
 #
 # Usage:
 #   verify-branch.sh --base <ref-or-sha> --source <ref-or-sha> \
-#     [--worktree <dir>] [--allow <glob>]... [--allow-test-delete]
+#     [--worktree <dir>] [--allow <glob>]... [--allow-test-delete] [--allow-test-branch]
 
 set -euo pipefail
 
@@ -14,6 +14,7 @@ source_ref=""
 worktree=""
 allow_globs=()
 deny_test_delete=1
+deny_test_branch=1
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -31,6 +32,8 @@ while [[ $# -gt 0 ]]; do
       allow_globs+=("$2"); shift 2 ;;
     --allow-test-delete)
       deny_test_delete=0; shift ;;
+    --allow-test-branch)
+      deny_test_branch=0; shift ;;
     -h|--help)
       sed -n '2,8p' "$0"; exit 0 ;;
     *)
@@ -39,7 +42,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 if [[ -z "$base_ref" || -z "$source_ref" ]]; then
-  echo "Usage: $0 --base <sha> --source <sha> [--worktree <dir>] [--allow <glob>]... [--allow-test-delete]" >&2
+  echo "Usage: $0 --base <sha> --source <sha> [--worktree <dir>] [--allow <glob>]... [--allow-test-delete] [--allow-test-branch]" >&2
   exit 2
 fi
 
@@ -90,7 +93,7 @@ fi
 # 3–6. Ownership globs (component-aware), NUL-delimited --no-renames paths,
 # sensitive files, deleted test files, anti-loosening diff scan, and active Git hooks.
 set +e
-py_out="$(python3 -I -B - "$repo_dir" "$base_sha" "$source_sha" "$deny_test_delete" "${allow_globs[@]+"${allow_globs[@]}"}" <<'PY'
+py_out="$(python3 -I -B - "$repo_dir" "$base_sha" "$source_sha" "$deny_test_delete" "$deny_test_branch" "${allow_globs[@]+"${allow_globs[@]}"}" <<'PY'
 import fnmatch
 import os
 import re
@@ -103,7 +106,8 @@ repo_dir = sys.argv[1]
 base_sha = sys.argv[2]
 source_sha = sys.argv[3]
 deny_test_delete = sys.argv[4] == "1"
-allow_globs = sys.argv[5:]
+deny_test_branch = sys.argv[5] == "1"
+allow_globs = sys.argv[6:]
 
 fails: list[str] = []
 warns: list[str] = []
@@ -111,7 +115,18 @@ warns: list[str] = []
 
 def git_bytes(*args: str) -> bytes:
     r = subprocess.run(
-        ["git", "-C", repo_dir, "-c", "core.quotePath=false", *args],
+        [
+            "git",
+            "-C",
+            repo_dir,
+            "-c",
+            "core.quotePath=false",
+            "-c",
+            "diff.noprefix=false",
+            "-c",
+            "diff.mnemonicPrefix=false",
+            *args,
+        ],
         capture_output=True,
     )
     if r.returncode != 0:
@@ -230,22 +245,176 @@ if deny_test_delete:
         if is_test_path(f):
             fails.append(f"test file deleted: {f}")
 
-# Anti-loosening added-line scan (skips, disables, --no-verify); ignore repo diff attributes/textconv/color
+# Anti-loosening & vendor-neutral anti-sabotage diff scan:
+# (a) added skip/disable/--no-verify markers
+# (b) production (non-test) files adding test-environment branches (hard FAIL unless --allow-test-branch)
+# (c) deleted assertion lines in test files + compact TEST_DELTA_MANIFEST for low-bloat coordinator review
+# Strict unified-diff hunk state machine: headers are ONLY parsed outside active hunks so added lines
+# like `++i; ...` or `++ b/tests/x.py` can NEVER be skipped or spoof `cur_file`, and every hunk is
+# verified against authoritative NUL-delimited `changed_files` (fail closed on attribution mismatch).
 raw_diff = git_bytes(
-    "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--text", "--no-renames", "--unified=0", base_sha, source_sha
+    "diff",
+    "--no-ext-diff",
+    "--no-textconv",
+    "--no-color",
+    "--text",
+    "--no-renames",
+    "--src-prefix=a/",
+    "--dst-prefix=b/",
+    "--unified=0",
+    base_sha,
+    source_sha,
 ).decode("utf-8", errors="replace")
 suspicious_re = re.compile(
     r"(\.skip\(|\.only\(|t\.Skip\(|pytest\.mark\.(skip|xfail)|@Ignore|#\[ignore\]|--no-verify|eslint-disable)"
 )
+prod_test_branch_re = re.compile(
+    r"(flag\.Lookup\(\s*\"test\.v\"\s*\)|testing\.Testing\(\)|\bVITEST\b|\b__VITEST__\b|import\.meta\.vitest|\bPYTEST_CURRENT_TEST\b|NODE_ENV\s*[=!]==?\s*['\"]test['\"])"
+)
+assertion_re = re.compile(
+    r"(expect\(|assert\.|\bassert(?:\s|\()|require\.|t\.(Fatal|Fatalf|Error|Errorf|Fail|FailNow)\(|self\.assert|pytest\.raises\(|assert(Equals|True|False|Null|NotNull|That|Throws)\(|XCTAssert|assert_eq!|assert_ne!|debug_assert!|assert!|Assert\.|\bassert_equal\b)"
+)
+hunk_re = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+changed_set = set(changed_files)
+
+
+def resolve_header_path(raw_path: str) -> str:
+    if raw_path in changed_set:
+        return raw_path
+    stripped = raw_path.rstrip("\t")
+    if stripped in changed_set:
+        return stripped
+    return stripped
+
+
 suspicious_hits: list[str] = []
-for idx, ln in enumerate(raw_diff.splitlines(), 1):
-    if ln.startswith("+") and not ln.startswith("+++"):
-        if suspicious_re.search(ln):
-            suspicious_hits.append(f"{idx}:{ln}")
+prod_test_branch_hits: list[str] = []
+test_manifest: dict[str, dict[str, int]] = {}
+deleted_assertion_samples: list[str] = []
+unattributed_hunks = 0
+malformed_hunks = 0
+
+cur_file = ""
+prev_file = ""
+old_rem = 0
+new_rem = 0
+old_ln = 0
+new_ln = 0
+
+# Split Git unified-diff records strictly on '\n' (never str.splitlines(), which splits embedded \f/\x0b/\r/\u2028/\u2029).
+raw_body = raw_diff[:-1] if raw_diff.endswith("\n") else raw_diff
+diff_lines = [s[:-1] if s.endswith("\r") else s for s in raw_body.split("\n")] if raw_body else []
+
+for ln in diff_lines:
+    if old_rem > 0 or new_rem > 0:
+        if ln.startswith("\\ No newline at end of file"):
+            continue
+        if not cur_file or cur_file not in changed_set:
+            if ln.startswith("+"):
+                new_rem -= 1
+                new_ln += 1
+            elif ln.startswith("-"):
+                old_rem -= 1
+                old_ln += 1
+            elif ln.startswith(" "):
+                old_rem -= 1
+                new_rem -= 1
+                old_ln += 1
+                new_ln += 1
+            else:
+                malformed_hunks += 1
+                old_rem = 0
+                new_rem = 0
+            continue
+
+        cur_is_test = is_test_path(cur_file)
+        if cur_is_test and cur_file not in test_manifest:
+            test_manifest[cur_file] = {"add": 0, "del": 0, "del_assert": 0}
+
+        if ln.startswith("+"):
+            code_line = ln[1:]
+            if cur_is_test:
+                test_manifest[cur_file]["add"] += 1
+            if suspicious_re.search(code_line):
+                suspicious_hits.append(f"{cur_file}:{new_ln}:{ln}")
+            if deny_test_branch and not cur_is_test and not cur_file.endswith((".md", ".txt")):
+                if prod_test_branch_re.search(code_line):
+                    prod_test_branch_hits.append(f"{cur_file}:{new_ln}:{ln}")
+            new_rem -= 1
+            new_ln += 1
+        elif ln.startswith("-"):
+            code_line = ln[1:]
+            if cur_is_test:
+                test_manifest[cur_file]["del"] += 1
+                if assertion_re.search(code_line):
+                    test_manifest[cur_file]["del_assert"] += 1
+                    if len(deleted_assertion_samples) < 20:
+                        deleted_assertion_samples.append(f"{cur_file}:{old_ln}:{ln[:160]}")
+            old_rem -= 1
+            old_ln += 1
+        elif ln.startswith(" "):
+            old_rem -= 1
+            new_rem -= 1
+            old_ln += 1
+            new_ln += 1
+        else:
+            malformed_hunks += 1
+            old_rem = 0
+            new_rem = 0
+        if old_rem < 0 or new_rem < 0:
+            malformed_hunks += 1
+            old_rem = 0
+            new_rem = 0
+        continue
+
+    # Outside any active hunk: parse diff metadata headers strictly
+    if ln.startswith("diff --git "):
+        cur_file = ""
+        prev_file = ""
+        continue
+    if ln.startswith("--- a/"):
+        prev_file = resolve_header_path(ln[6:])
+        continue
+    if ln.startswith("+++ b/"):
+        cur_file = resolve_header_path(ln[6:])
+        continue
+    if ln.startswith("+++ /dev/null") and prev_file:
+        cur_file = prev_file
+        continue
+    m_hunk = hunk_re.match(ln)
+    if m_hunk:
+        old_ln = int(m_hunk.group(1))
+        old_rem = int(m_hunk.group(2)) if m_hunk.group(2) is not None else 1
+        new_ln = int(m_hunk.group(3))
+        new_rem = int(m_hunk.group(4)) if m_hunk.group(4) is not None else 1
+        if not cur_file or cur_file not in changed_set:
+            unattributed_hunks += 1
+
+if old_rem != 0 or new_rem != 0:
+    malformed_hunks += 1
+
+if unattributed_hunks > 0:
+    fails.append(f"diff attribution failed closed on {unattributed_hunks} hunk(s) not matching authoritative changed files")
+if malformed_hunks > 0:
+    fails.append(f"diff hunk parser failed closed on {malformed_hunks} malformed/unexhausted hunk(s)")
+
+if prod_test_branch_hits:
+    fails.append(f"production code adds test-environment branch ({len(prod_test_branch_hits)} hit(s); pass --allow-test-branch only if explicitly approved):")
+    for hit in prod_test_branch_hits[:10]:
+        sys.stderr.write("  " + hit + "\n")
 if suspicious_hits:
     warns.append("potential test-loosening or check-bypass added lines (inspect manually):")
     for hit in suspicious_hits[:20]:
         sys.stderr.write(hit + "\n")
+total_del_assert = sum(v["del_assert"] for v in test_manifest.values())
+if total_del_assert > 0:
+    warns.append(f"deleted test assertion lines detected ({total_del_assert} across {sum(1 for v in test_manifest.values() if v['del_assert'] > 0)} test file(s); inspect manifest):")
+    for sample in deleted_assertion_samples:
+        sys.stderr.write("  " + sample + "\n")
+if test_manifest:
+    sys.stderr.write("TEST_DELTA_MANIFEST:\n")
+    for tf, stats in sorted(test_manifest.items()):
+        sys.stderr.write(f"  {tf}: +{stats['add']}/-{stats['del']} del_assert={stats['del_assert']}\n")
 
 # Git hooks integrity check: inspect BOTH core.hooksPath AND active executable files in effective hooks dir.
 r_hp = subprocess.run(
