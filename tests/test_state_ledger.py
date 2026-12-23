@@ -421,8 +421,11 @@ class StateLedgerTests(unittest.TestCase):
             json.dumps({"projects": {"demo": {"path": str(self.repo.resolve())}}}), encoding="utf-8"
         )
         rsi_py = rsi_dir / "rsi.py"
+        # Verify probe_rsi passes --home <CONDUCTOR_RSI_HOME> explicitly to isolate override registries!
         rsi_py.write_text(
-            'import json; print(json.dumps({"should_run": True, "reason": "anomaly_interrupt", "per_project_slices": {"demo": 9}, "anomalies": ["demo:serial_gate_burst=3in30m"]}))\n',
+            'import json, sys\n'
+            'assert "--home" in sys.argv and sys.argv[sys.argv.index("--home") + 1] == ' + repr(str(rsi_dir)) + ', sys.argv\n'
+            'print(json.dumps({"should_run": True, "reason": "anomaly_interrupt", "per_project_slices": {"demo": 9}, "anomalies": ["demo:serial_gate_burst=3in30m"]}))\n',
             encoding="utf-8",
         )
         rsi_py.chmod(rsi_py.stat().st_mode | stat.S_IXUSR)
@@ -430,6 +433,32 @@ class StateLedgerTests(unittest.TestCase):
         self.assertEqual(r_rsi.returncode, 0, r_rsi.stderr)
         self.assertIn("RSI_STATUS=DUE reason=anomaly_interrupt", r_rsi.stdout)
         self.assertIn("demo:serial_gate_burst=3in30m", r_rsi.stdout)
+
+        # status surfaces RSI Class A red lights on line 2 (above 40-line cap) and stays silent when healthy!
+        r_st_red = self._run("status", env_extra={"CONDUCTOR_EPOCH": "2", "CONDUCTOR_RSI_HOME": str(rsi_dir)})
+        self.assertEqual(r_st_red.returncode, 0, r_st_red.stderr)
+        st_lines = r_st_red.stdout.splitlines()
+        self.assertGreaterEqual(len(st_lines), 2)
+        self.assertTrue(st_lines[1].startswith("RED_LIGHTS: "), st_lines[:3])
+        self.assertIn("RSI:demo:serial_gate_burst=3in30m", st_lines[1])
+
+        # Routine workload_cadence / initial_calibration / Class B advisories with anomalies=[] MUST stay silent in status!
+        for reason in ("workload_cadence", "initial_calibration"):
+            rsi_py.write_text(
+                f'import json; print(json.dumps({{"should_run": True, "reason": {reason!r}, "anomalies": [], "advisories": ["demo:slice_too_fat=12f/900L"]}}))\n',
+                encoding="utf-8",
+            )
+            r_cad_st = self._run("status", env_extra={"CONDUCTOR_EPOCH": "2", "CONDUCTOR_RSI_HOME": str(rsi_dir)})
+            self.assertEqual(r_cad_st.returncode, 0, r_cad_st.stderr)
+            self.assertNotIn("RED_LIGHTS:", r_cad_st.stdout)
+            # Scheduling visibility still remains in audit!
+            r_cad_au = self._run("audit", env_extra={"CONDUCTOR_EPOCH": "2", "CONDUCTOR_RSI_HOME": str(rsi_dir)})
+            self.assertIn(f"RSI_STATUS=DUE reason={reason}", r_cad_au.stdout)
+
+        rsi_py.write_text('import json; print(json.dumps({"should_run": False, "anomalies": []}))\n', encoding="utf-8")
+        r_st_ok = self._run("status", env_extra={"CONDUCTOR_EPOCH": "2", "CONDUCTOR_RSI_HOME": str(rsi_dir)})
+        self.assertEqual(r_st_ok.returncode, 0, r_st_ok.stderr)
+        self.assertNotIn("RED_LIGHTS:", r_st_ok.stdout)
 
         # Malformed/non-dict/non-string RSI outputs MUST NOT crash audit!
         for bad_payload in ("[]", "null", '{"should_run": true, "anomalies": [123, "bad\\nline"]}'):

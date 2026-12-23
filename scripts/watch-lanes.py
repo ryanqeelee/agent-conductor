@@ -129,7 +129,7 @@ _QUOTA_LIMIT_RE = re.compile(
     r")",
     re.IGNORECASE | re.MULTILINE,
 )
-_CODEX_IDLE_RE = re.compile(r"›\s*Ask Codex to do anything")
+_CODEX_IDLE_RE = re.compile(r"^›\s*Ask Codex to do anything", re.MULTILINE)
 _CLAUDE_IDLE_PROMPT_RE = re.compile(r"^\s*❯\s*$", re.MULTILINE)
 _SHELL_PROMPT_RE = re.compile(r"(?:^[^\n]*[$#%]\s*$|^\s*❯\s*$)")
 _NON_CHEVRON_SHELL_PROMPT_RE = re.compile(r"^[^\n]*[$#%]\s*$")
@@ -167,6 +167,188 @@ def _is_bare_shell_command(pane_command: str) -> bool:
     return base in _SHELL_COMMANDS
 
 
+def _vendor_from_pane_command(pane_command: str) -> str:
+    cmd = (pane_command or "").strip()
+    if not cmd:
+        return ""
+    base = Path(cmd).name.lstrip("-").lower()
+    if base.startswith("claude"):
+        return "claude"
+    if base.startswith("codex"):
+        return "codex"
+    if base.startswith("agy"):
+        return "agy"
+    return ""
+
+
+# Strictly anchored TUI chrome patterns for reasoning-effort detection.
+# Never match free-form prose, assistant bullets, Markdown blockquotes, or diff lines (+/-).
+_CODEX_EFFORT_RE = re.compile(
+    r"^\s*(?:GPT-[A-Za-z0-9._-]+|o[134][A-Za-z0-9._-]*)\s+(low|medium|high|xhigh|max)\s+·\s+(?:~|/|\.)\S*",
+    re.IGNORECASE,
+)
+_CLAUDE_EFFORT_BANNER_RE = re.compile(
+    r"^[▗▘▝▛▜▙▟█▀▄▌▐▓▒░]+\s+(?:Opus|Sonnet|Fable|Haiku)\s+\d[\w.-]*(?:\s+with\s+(low|medium|high|xhigh|max)\s+effort)?\s*·\s*(?:Claude|API|Bedrock|Vertex|Foundry)\b",
+    re.IGNORECASE,
+)
+_CLAUDE_THINKING_EFFORT_RE = re.compile(
+    r"^[✻✶✢✳✽⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]\s+[A-Za-z][A-Za-z0-9_-]*(?:…|\.{3})\s*\([^)]*\bthinking\s+with\s+(low|medium|high|xhigh|max)\s+effort\b[^)]*\)\s*$",
+    re.IGNORECASE,
+)
+_CLAUDE_SET_EFFORT_RE = re.compile(
+    r"^(?:\s{0,4}⎿\s+|)(?:Set\s+effort\s+level\s+to|Effort(?:\s+level)?\s+(?:is\s+)?set\s+to)\s+(low|medium|high|xhigh|max)\s*\.?\s*$",
+    re.IGNORECASE,
+)
+_CLAUDE_EFFORT_CMD_ECHO_RE = re.compile(
+    r"^❯\s+/effort(?:\s+\S+)?\s*$",
+    re.IGNORECASE,
+)
+_CODEX_PROMPT_LINE_RE = re.compile(r"^›")
+_CLAUDE_SPINNER_CHROME_LINE_RE = re.compile(
+    r"^(?:"
+    r"[─━═-]{3,}\s*$"
+    r"|\s*❯\s*$"
+    r"|\s*\d+%\s+until\s+auto-compact\b.*$"
+    r"|\s*(?:·\s*)?esc to interrupt\s*$"
+    r"|\s*(?:⏵⏵\s*)?(?:bypass permissions|auto mode|plan mode|accept edits|Claude\s+Code|claude\.exe)\b.*$"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def _is_active_claude_spinner_tail(tail_lines: list[str]) -> bool:
+    """Return True iff every line after a spinner is Claude bottom chrome and NOT pure IDLE."""
+    if not all(_CLAUDE_SPINNER_CHROME_LINE_RE.match(ln) for ln in tail_lines):
+        return False
+    tail_joined = "\n".join(tail_lines)
+    # Pure IDLE status bar (shift+tab to cycle / bypass permissions WITHOUT esc to interrupt)
+    # means the turn is no longer actively thinking.
+    has_interrupt = bool(re.search(r"esc to interrupt", tail_joined, re.IGNORECASE))
+    has_mode_footer = bool(_CLAUDE_IDLE_FOOTER_RE.search(tail_joined))
+    if has_mode_footer and not has_interrupt:
+        return False
+    return True
+
+EFFORT_RANK = {
+    "low": 1,
+    "default": 2,
+    "medium": 2,
+    "high": 3,
+    "xhigh": 4,
+    "max": 4,
+}
+
+
+def effort_satisfies(actual: str, required: str) -> bool:
+    """Return True iff actual detected effort ordinally meets or exceeds required."""
+    req = (required or "").strip().lower()
+    if not req or req == "any":
+        return True
+    act = (actual or "").strip().lower()
+    if act not in EFFORT_RANK or req not in EFFORT_RANK:
+        return False
+    return EFFORT_RANK[act] >= EFFORT_RANK[req]
+
+
+def _slice_after_latest_quota_boundary(text: str) -> tuple[bool, str]:
+    """Return (has_quota_boundary, post_quota_lines) on multiline normalized text.
+
+    Single source of truth for quota-boundary detection across `classify_tmux_pane` and
+    `detect_pane_effort` so terminal-wrapped multiline quota messages cannot diverge
+    between pane classification and effort parsing. Slices strictly after the physical
+    line containing the end of the latest match so mid-line remainders cannot spoof col-0 anchors.
+    """
+    matches = list(_QUOTA_LIMIT_RE.finditer(text))
+    if not matches:
+        return False, text
+    nl = text.find("\n", matches[-1].end())
+    if nl == -1:
+        return True, ""
+    return True, text[nl + 1:]
+
+
+def detect_pane_effort(text: str, vendor: str = "") -> str:
+    """Detect visible reasoning effort level from live Claude/Codex TUI chrome.
+
+    Returns one of: 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'default' | ''.
+    'default' means a live Claude header banner is visible WITHOUT 'with <level> effort'
+    (indicating the model's uncustomized default, equivalent to medium).
+
+    Uses the same active-pane vendor & multiline quota boundary as `classify_tmux_pane`:
+    - Any evidence preceding the latest multiline `_QUOTA_LIMIT_RE` boundary is discarded
+      via `_slice_after_latest_quota_boundary` so stale effort cannot survive quota errors
+      (single-line or wrapped across terminal lines).
+    - Codex: binds strictly to the live footer below the latest column-0 Codex prompt
+      (`^›` / `_CODEX_IDLE_RE`) or `_WORKING_RE` line with zero subsequent Claude/shell chrome.
+    - Claude: evaluates a sequential state machine over non-empty post-quota lines: startup
+      banner, adjacent non-empty `^❯ /effort` command/confirmation pairs (invalidating older
+      evidence if a newer `/effort` command has an unrecognized response), and active
+      column-0 thinking spinners only when nothing but Claude bottom chrome follows them.
+    """
+    cleaned = "\n".join(ln.rstrip() for ln in text.replace("\r\n", "\n").splitlines())
+    _, post_quota_text = _slice_after_latest_quota_boundary(cleaned)
+    non_empty = [ln for ln in post_quota_text.splitlines() if ln.strip()]
+    v = (vendor or "").strip().lower()
+    if not v:
+        cls = classify_tmux_pane(cleaned)
+        cls_v = cls.get("vendor", "")
+        if cls_v in ("claude", "codex"):
+            v = cls_v
+        elif cls_v == "agy" or cls.get("state") == "RATE_LIMITED":
+            return ""
+    if v in ("", "codex"):
+        last_anchor_idx = -1
+        for idx in range(len(non_empty) - 1, -1, -1):
+            ln = non_empty[idx]
+            if _CODEX_PROMPT_LINE_RE.match(ln) or _CODEX_IDLE_RE.search(ln) or _WORKING_RE.search(ln):
+                last_anchor_idx = idx
+                break
+        if last_anchor_idx >= 0:
+            footer_lines = non_empty[last_anchor_idx + 1:]
+            superseded = any(
+                _CLAUDE_IDLE_PROMPT_RE.match(fl)
+                or _CLAUDE_IDLE_FOOTER_RE.search(fl)
+                or _NON_CHEVRON_SHELL_PROMPT_RE.search(fl)
+                or _CLAUDE_EFFORT_BANNER_RE.match(fl)
+                or _AGY_CONTEXT_RE.search(fl)
+                for fl in footer_lines
+            )
+            if not superseded and len(footer_lines) <= 4:
+                for ln in reversed(footer_lines):
+                    m = _CODEX_EFFORT_RE.match(ln)
+                    if m:
+                        return m.group(1).lower()
+    if v in ("", "claude"):
+        effort = ""
+        n = len(non_empty)
+        for i, ln in enumerate(non_empty):
+            m = _CLAUDE_EFFORT_BANNER_RE.match(ln)
+            if m:
+                effort = m.group(1).lower() if m.group(1) else "default"
+                continue
+            if _CLAUDE_EFFORT_CMD_ECHO_RE.match(ln):
+                nxt = non_empty[i + 1] if i + 1 < n else ""
+                m_set = _CLAUDE_SET_EFFORT_RE.match(nxt)
+                if m_set:
+                    effort = m_set.group(1).lower()
+                else:
+                    # Newer /effort command with unrecognized/missing confirmation invalidates older evidence.
+                    effort = ""
+                continue
+            m = _CLAUDE_THINKING_EFFORT_RE.match(ln)
+            if m:
+                spinner_lvl = m.group(1).lower()
+                # Active spinner counts when part of the active work segment (only active bottom chrome follows).
+                # If a newer spinner cannot be validated as active and contradicts prior effort evidence,
+                # invalidate prior effort (fail closed) instead of authorizing from a stale banner.
+                if _is_active_claude_spinner_tail(non_empty[i + 1:]):
+                    effort = spinner_lvl
+                elif effort and spinner_lvl != effort:
+                    effort = ""
+        return effort
+    return ""
+
+
 def _has_trailing_shell_prompt(text_block: str, match_re: re.Pattern[str]) -> bool:
     """Return True if a live shell prompt appears strictly AFTER the last match of match_re."""
     matches = list(match_re.finditer(text_block))
@@ -198,9 +380,19 @@ def classify_tmux_pane(text: str, pane_command: str = "") -> dict[str, str]:
     bottom = "\n".join(lines[-12:])
     last_nonempty = nonempty[-1].strip() if nonempty else ""
 
-    has_claude = bool(_CLAUDE_CONTEXT_RE.search(bottom))
-    has_codex = bool(_CODEX_CONTEXT_RE.search(bottom))
-    has_agy = bool(_AGY_CONTEXT_RE.search(bottom)) and not (has_claude or has_codex)
+    cmd_vendor = _vendor_from_pane_command(pane_command)
+    codex_ctx_pos = max((m.end() for m in _CODEX_CONTEXT_RE.finditer(bottom)), default=-1)
+    claude_ctx_pos = max((m.end() for m in _CLAUDE_CONTEXT_RE.finditer(bottom)), default=-1)
+    agy_ctx_pos = max((m.end() for m in _AGY_CONTEXT_RE.finditer(bottom)), default=-1)
+    has_claude = claude_ctx_pos >= 0
+    has_codex = codex_ctx_pos >= 0
+    has_agy = agy_ctx_pos >= 0 and not (has_claude or has_codex)
+    latest_ctx_vendor = "unknown"
+    latest_pos = -1
+    for pos, name in ((codex_ctx_pos, "codex"), (claude_ctx_pos, "claude"), (agy_ctx_pos, "agy")):
+        if pos > latest_pos:
+            latest_pos = pos
+            latest_ctx_vendor = name
 
     # 1. Specific interactive approval / confirmation / question prompts FIRST (even if pane_command is a shell
     # running a compound bash 3.2 command like `a; b` — trailing-shell-prompt guards already reject stale prompts!).
@@ -215,7 +407,7 @@ def classify_tmux_pane(text: str, pane_command: str = "") -> dict[str, str]:
         excerpt = _extract_prompt_excerpt(lines, ("Would you like", "Approve", "confirm", "Allow command"))
         return {
             "state": "WAITING_INPUT",
-            "vendor": "codex",
+            "vendor": cmd_vendor or "codex",
             "reason": "codex_approval_prompt",
             "hint": "Review against Ask-First before approving",
             "excerpt": excerpt,
@@ -232,7 +424,7 @@ def classify_tmux_pane(text: str, pane_command: str = "") -> dict[str, str]:
             excerpt = _extract_prompt_excerpt(lines, ("Do you want", "Allow", "Enter to select", "permission"))
             return {
                 "state": "WAITING_INPUT",
-                "vendor": "claude",
+                "vendor": cmd_vendor or "claude",
                 "reason": "claude_confirmation_prompt",
                 "hint": "Review against Ask-First before responding",
                 "excerpt": excerpt,
@@ -246,7 +438,7 @@ def classify_tmux_pane(text: str, pane_command: str = "") -> dict[str, str]:
         excerpt = _extract_prompt_excerpt(lines, ("enter submit", "› 1.", "? "))
         return {
             "state": "WAITING_INPUT",
-            "vendor": "codex",
+            "vendor": cmd_vendor or "codex",
             "reason": "codex_question_modal_open",
             "hint": "Select option with `tmux-lane.sh answer`",
             "excerpt": excerpt,
@@ -260,13 +452,13 @@ def classify_tmux_pane(text: str, pane_command: str = "") -> dict[str, str]:
         excerpt = _extract_prompt_excerpt(lines, ("? ", "Queued follow-up", "⇧←"))
         return {
             "state": "WAITING_INPUT",
-            "vendor": "codex",
+            "vendor": cmd_vendor or "codex",
             "reason": "codex_queued_question",
             "hint": "Open via Shift+Left (`tmux-lane.sh answer`) or inspect full question",
             "excerpt": excerpt,
         }
     if _GENERIC_YN_RE.search(last_nonempty):
-        yn_vendor = "agy" if has_agy else ("claude" if has_claude else ("codex" if has_codex else "unknown"))
+        yn_vendor = cmd_vendor or latest_ctx_vendor
         return {
             "state": "WAITING_INPUT",
             "vendor": yn_vendor,
@@ -277,7 +469,7 @@ def classify_tmux_pane(text: str, pane_command: str = "") -> dict[str, str]:
 
     # Any other visible highlighted numbered menu near the bottom MUST block send (before WORKING fallback).
     if _HIGHLIGHTED_MENU_RE.search(bottom) and not _has_trailing_shell_prompt(tail, _HIGHLIGHTED_MENU_RE):
-        menu_vendor = "agy" if has_agy else ("claude" if has_claude else ("codex" if has_codex else "unknown"))
+        menu_vendor = cmd_vendor or latest_ctx_vendor
         return {
             "state": "WAITING_INPUT",
             "vendor": menu_vendor,
@@ -309,8 +501,20 @@ def classify_tmux_pane(text: str, pane_command: str = "") -> dict[str, str]:
 
     # 1b. Quota exhaustion / 429 rate-limit banners MUST be caught BEFORE `_WORKING_RE` (e.g. Codex prints
     # `• Server is busy, reconnecting 1/5 (... • esc to interrupt)` above `└ Exceeded retry limit, last status: 429 Too Many Requests`).
-    if _QUOTA_LIMIT_RE.search(bottom) and not _has_trailing_shell_prompt(tail, _QUOTA_LIMIT_RE):
-        rl_vendor = "agy" if has_agy else ("claude" if has_claude else ("codex" if has_codex else "unknown"))
+    # Recognized foreground vendor command remains authoritative; otherwise ONLY vendor context appearing strictly
+    # after the latest multiline quota boundary can corroborate the vendor (shared with `detect_pane_effort`).
+    has_quota, post_quota = _slice_after_latest_quota_boundary(bottom)
+    if has_quota and not _has_trailing_shell_prompt(tail, _QUOTA_LIMIT_RE):
+        if cmd_vendor:
+            rl_vendor = cmd_vendor
+        else:
+            rl_vendor = "unknown"
+            rl_pos = -1
+            for rx, name in ((_CODEX_CONTEXT_RE, "codex"), (_CLAUDE_CONTEXT_RE, "claude"), (_AGY_CONTEXT_RE, "agy")):
+                p = max((m.end() for m in rx.finditer(post_quota)), default=-1)
+                if p > rl_pos:
+                    rl_pos = p
+                    rl_vendor = name
         excerpt = _extract_prompt_excerpt(
             lines,
             (
@@ -334,8 +538,9 @@ def classify_tmux_pane(text: str, pane_command: str = "") -> dict[str, str]:
             "excerpt": excerpt,
         }
 
-    # Unrecognized Antigravity/Gemini TUI: return honest UNKNOWN until verified Gemini fixtures exist.
-    if has_agy:
+    # Recognized foreground vendor command is authoritative for dispatch eligibility:
+    # never let historical scrollback from another vendor authorize WORKING or IDLE!
+    if cmd_vendor == "agy" or (not cmd_vendor and (has_agy or latest_ctx_vendor == "agy")):
         return {
             "state": "UNKNOWN",
             "vendor": "agy",
@@ -344,9 +549,34 @@ def classify_tmux_pane(text: str, pane_command: str = "") -> dict[str, str]:
             "excerpt": last_nonempty[:160],
         }
 
-    # 2. Active working indicators (reject stale Working line followed by a shell prompt)
+    # 2. Active working indicators (reject stale Working line followed by a shell prompt,
+    # and reject conflicting-vendor working scrollback when foreground command names another vendor)
     if _WORKING_RE.search(bottom) and not _has_trailing_shell_prompt(tail, _WORKING_RE):
-        if has_codex:
+        if cmd_vendor == "claude":
+            if has_codex and not has_claude and "Proofing" not in bottom:
+                return {
+                    "state": "UNKNOWN",
+                    "vendor": "claude",
+                    "reason": "conflicting_scrollback",
+                    "hint": "",
+                    "excerpt": last_nonempty[:160],
+                }
+            vendor = "claude"
+        elif cmd_vendor == "codex":
+            if has_claude and not has_codex:
+                return {
+                    "state": "UNKNOWN",
+                    "vendor": "codex",
+                    "reason": "conflicting_scrollback",
+                    "hint": "",
+                    "excerpt": last_nonempty[:160],
+                }
+            vendor = "codex"
+        elif has_codex and has_claude:
+            codex_pos = max((m.end() for m in _CODEX_CONTEXT_RE.finditer(bottom)), default=-1)
+            claude_pos = max((m.end() for m in _CLAUDE_CONTEXT_RE.finditer(bottom)), default=-1)
+            vendor = "claude" if claude_pos >= codex_pos else "codex"
+        elif has_codex:
             vendor = "codex"
         elif has_claude or "Proofing" in bottom:
             vendor = "claude"
@@ -360,8 +590,27 @@ def classify_tmux_pane(text: str, pane_command: str = "") -> dict[str, str]:
             "excerpt": "",
         }
 
-    # 3. Idle at prompt (require explicit live vendor footer; reject stale scrollback above a shell prompt)
-    if _CODEX_IDLE_RE.search(bottom) and not _has_trailing_shell_prompt(tail, _CODEX_IDLE_RE):
+    # 3. Idle at prompt (resolve active vendor from authoritative foreground command & latest live chrome; reject stale scrollback above a shell prompt)
+    codex_idle_matches = (
+        list(_CODEX_IDLE_RE.finditer(bottom))
+        if cmd_vendor != "claude" and not _has_trailing_shell_prompt(tail, _CODEX_IDLE_RE)
+        else []
+    )
+    claude_idle_matches = (
+        list(_CLAUDE_IDLE_PROMPT_RE.finditer(bottom))
+        if cmd_vendor != "codex" and _has_claude_idle_footer_after_prompt(bottom)
+        else []
+    )
+    if codex_idle_matches and claude_idle_matches:
+        chosen_idle = "claude" if claude_idle_matches[-1].end() > codex_idle_matches[-1].end() else "codex"
+        return {
+            "state": "IDLE",
+            "vendor": chosen_idle,
+            "reason": "idle_prompt",
+            "hint": "",
+            "excerpt": "",
+        }
+    if codex_idle_matches:
         return {
             "state": "IDLE",
             "vendor": "codex",
@@ -369,18 +618,18 @@ def classify_tmux_pane(text: str, pane_command: str = "") -> dict[str, str]:
             "hint": "",
             "excerpt": "",
         }
+    if claude_idle_matches:
+        return {
+            "state": "IDLE",
+            "vendor": "claude",
+            "reason": "idle_prompt",
+            "hint": "",
+            "excerpt": "",
+        }
     if _CLAUDE_IDLE_PROMPT_RE.search(bottom):
-        if _has_claude_idle_footer_after_prompt(bottom):
-            return {
-                "state": "IDLE",
-                "vendor": "claude",
-                "reason": "idle_prompt",
-                "hint": "",
-                "excerpt": "",
-            }
         return {
             "state": "UNKNOWN",
-            "vendor": "unknown",
+            "vendor": cmd_vendor or "unknown",
             "reason": "unclassified_prompt",
             "hint": "",
             "excerpt": last_nonempty[:160],
@@ -388,7 +637,7 @@ def classify_tmux_pane(text: str, pane_command: str = "") -> dict[str, str]:
 
     return {
         "state": "UNKNOWN",
-        "vendor": "unknown",
+        "vendor": cmd_vendor or "unknown",
         "reason": "unclassified",
         "hint": "",
         "excerpt": last_nonempty[:160],
@@ -1037,6 +1286,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--json", action="store_true", help="Emit events as JSON")
     ap.add_argument("--print-backend", action="store_true", help="Print resolved OS backend and exit")
     ap.add_argument("--classify-stdin", action="store_true", help="Read captured tmux pane text from stdin, print JSON classification, and exit")
+    ap.add_argument("--detect-effort-stdin", action="store_true", help="Read captured tmux pane text from stdin, print detected effort level, and exit")
+    ap.add_argument("--vendor", default="", help="Optional vendor hint (claude|codex) for --detect-effort-stdin")
     ap.add_argument("--parse-menu-stdin", action="store_true", help="Read captured tmux pane text from stdin, print active bottom numbered menu JSON, and exit")
     ap.add_argument("--pane-command", default="", help="Optional tmux #{pane_current_command} used with --classify-stdin to detect returned bare shells")
     args = ap.parse_args(argv)
@@ -1046,7 +1297,13 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.classify_stdin:
-        print(json.dumps(classify_tmux_pane(sys.stdin.read(), pane_command=args.pane_command), ensure_ascii=False))
+        raw_in = sys.stdin.read()
+        cls_out = classify_tmux_pane(raw_in, pane_command=args.pane_command)
+        print(json.dumps(cls_out, ensure_ascii=False))
+        return 0
+
+    if args.detect_effort_stdin:
+        print(detect_pane_effort(sys.stdin.read(), vendor=args.vendor))
         return 0
 
     if args.parse_menu_stdin:

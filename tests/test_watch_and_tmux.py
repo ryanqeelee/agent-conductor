@@ -260,6 +260,256 @@ Enter to select · Esc to cancel
         self.assertEqual(r_dash_cmd.returncode, 0, r_dash_cmd.stderr)
         self.assertEqual(json.loads(r_dash_cmd.stdout)["reason"], "shell_prompt_active")
 
+        # Reasoning effort detection invariants (Claude banner/thinking/switch & Codex footer):
+        self.assertEqual(
+            self.mod.detect_pane_effort("▝▜██████▀  Opus 5.6 · Claude Ultra\n❯\n", vendor="claude"),
+            "default",
+        )
+        self.assertEqual(
+            self.mod.detect_pane_effort("▝▜██████▀  Opus 5.6 with high effort · Claude Ultra\n❯\n", vendor="claude"),
+            "high",
+        )
+        self.assertEqual(
+            self.mod.detect_pane_effort(
+                "▝▜██████▀  Opus 5.6 · Claude Ultra\n❯ /effort high\nEffort is set to high\n❯\n",
+                vendor="claude",
+            ),
+            "high",
+        )
+        self.assertEqual(
+            self.mod.detect_pane_effort("✳ Improvising… (thinking with high effort)\n❯\n", vendor="claude"),
+            "high",
+        )
+        self.assertEqual(
+            self.mod.detect_pane_effort("› Ask Codex to do anything\n  GPT-6.3-Astra high · ~/projects/demo\n", vendor="codex"),
+            "high",
+        )
+        self.assertEqual(
+            self.mod.detect_pane_effort("› Ask Codex to do anything\n  GPT-6.3-Astra medium · ~/projects/demo\n", vendor="codex"),
+            "medium",
+        )
+        self.assertEqual(
+            self.mod.detect_pane_effort("Discussing Opus 5.6 performance in prose\n❯\n", vendor="claude"),
+            "",
+        )
+        # Negative fixtures (Council R1/R2): prose, assistant bullets, bare output without /effort, diff lines, quotes, and old Codex footer above prompt MUST NOT spoof effort!
+        self.assertEqual(
+            self.mod.detect_pane_effort(
+                "▝▜██████▀  Opus 5.6 · Claude Ultra\nThe docs say Effort is set to high for this example.\n❯\n",
+                vendor="claude",
+            ),
+            "default",
+        )
+        self.assertEqual(
+            self.mod.detect_pane_effort(
+                "▝▜██████▀  Opus 5.6 with low effort · Claude Ultra\n● Effort is set to high.\n❯\n",
+                vendor="claude",
+            ),
+            "low",
+        )
+        self.assertEqual(
+            self.mod.detect_pane_effort(
+                "▝▜██████▀  Opus 5.6 with low effort · Claude Ultra\nSet effort level to high\n❯\n",
+                vendor="claude",
+            ),
+            "low",
+        )
+        self.assertEqual(
+            self.mod.detect_pane_effort(
+                "▝▜██████▀  Opus 5.6 · Claude Ultra\n+▝▜██████▀  Opus 5.6 with high effort · Claude Ultra\n❯\n",
+                vendor="claude",
+            ),
+            "default",
+        )
+        self.assertEqual(
+            self.mod.detect_pane_effort(
+                'The brief mentions "thinking with high effort" in quotes.\n❯\n',
+                vendor="claude",
+            ),
+            "",
+        )
+        self.assertEqual(
+            self.mod.detect_pane_effort("❯ /effort low\n  ⎿  Set effort level to low\n❯\n", vendor="claude"),
+            "low",
+        )
+        # Bash tool output indented with `⎿` MUST NOT spoof Claude effort without preceding `❯ /effort`!
+        self.assertEqual(
+            self.mod.detect_pane_effort(
+                "▝▜██████▀  Opus 5.6 with low effort · Claude Ultra\n● Bash(echo 'Set effort level to high')\n  ⎿  Set effort level to high\n❯\n",
+                vendor="claude",
+            ),
+            "low",
+        )
+        self.assertEqual(
+            self.mod.detect_pane_effort("› \nExample GPT-6.3-Astra high · docs\n", vendor="codex"),
+            "",
+        )
+        # Old Codex footer ABOVE current `›` prompt (with or without space) or ABOVE active WORKING MUST NOT match!
+        self.assertEqual(
+            self.mod.detect_pane_effort(
+                "  GPT-6.3-Astra high · ~/projects/demo\n› Ask Codex to do anything\n",
+                vendor="codex",
+            ),
+            "",
+        )
+        self.assertEqual(
+            self.mod.detect_pane_effort(
+                "  GPT-6.3-Astra high · ~/projects/demo\n›Ask Codex to do anything\n",
+                vendor="codex",
+            ),
+            "",
+        )
+        self.assertEqual(
+            self.mod.detect_pane_effort(
+                "GPT-6.3-Astra high · ~/projects/demo\n• Working (12s • esc to interrupt)\n",
+                vendor="codex",
+            ),
+            "",
+        )
+        # Positive: live Codex footer strictly BELOW active WORKING indicator DOES match!
+        self.assertEqual(
+            self.mod.detect_pane_effort(
+                "• Working (12s • esc to interrupt)\n  GPT-6.3-Astra high · ~/projects/demo\n",
+                vendor="codex",
+            ),
+            "high",
+        )
+        # Negative (Council R3 B2b): Claude markdown list bullet or indented blockquote transcript MUST NOT override low banner!
+        self.assertEqual(
+            self.mod.detect_pane_effort(
+                "▝▜██████▀  Opus 5.6 with low effort · Claude Ultra\n● Examples\n  • Analysis (thinking with high effort)\n❯\n  bypass permissions on (shift+tab to cycle)\n",
+                vendor="claude",
+            ),
+            "low",
+        )
+        self.assertEqual(
+            self.mod.detect_pane_effort(
+                "▝▜██████▀  Opus 5.6 with low effort · Claude Ultra\n● Here is a sample transcript:\n  > /effort high\n  Effort is set to high.\n❯\n  bypass permissions on (shift+tab to cycle)\n",
+                vendor="claude",
+            ),
+            "low",
+        )
+        self.assertEqual(
+            self.mod.detect_pane_effort(
+                "▝▜██████▀  Opus 5.6 with low effort · Claude Ultra\n● Here is a sample transcript:\n  ❯ /effort high\n  Effort is set to high.\n❯\n  bypass permissions on (shift+tab to cycle)\n",
+                vendor="claude",
+            ),
+            "low",
+        )
+        # Mixed-vendor transcript (Council R4 B2a): quoted Codex output inside active Claude pane MUST resolve to claude/low!
+        mixed_claude_quoting_codex = (
+            "▝▜██████▀  Opus 5.6 with low effort · Claude Ultra\n"
+            "● Here is a sample transcript:\n"
+            "  › Ask Codex to do anything\n"
+            "  GPT-6.3-Astra high · ~/projects/demo\n"
+            "❯\n"
+            "  bypass permissions on (shift+tab to cycle)\n"
+        )
+        cls_mixed = self.mod.classify_tmux_pane(mixed_claude_quoting_codex, pane_command="claude")
+        self.assertEqual(cls_mixed["state"], "IDLE")
+        self.assertEqual(cls_mixed["vendor"], "claude")
+        self.assertEqual(self.mod.classify_tmux_pane(mixed_claude_quoting_codex)["vendor"], "claude")
+        self.assertEqual(self.mod.detect_pane_effort(mixed_claude_quoting_codex, vendor="claude"), "low")
+        self.assertEqual(self.mod.detect_pane_effort(mixed_claude_quoting_codex, vendor=""), "low")
+        self.assertEqual(self.mod.detect_pane_effort(mixed_claude_quoting_codex, vendor="codex"), "")
+
+        # Historical Claude spinner followed by completed turns (Council R4 B2b) MUST NOT authorize dispatch!
+        historical_spinner = (
+            "✳ Improvising… (thinking with high effort)\n"
+            "● Done.\n"
+            "❯ Next task\n"
+            "● Finished.\n"
+            "❯\n"
+            "  bypass permissions on (shift+tab to cycle)\n"
+        )
+        self.assertEqual(self.mod.detect_pane_effort(historical_spinner, vendor="claude"), "")
+        # Active Claude spinner with only bottom chrome following DOES authorize!
+        active_spinner = (
+            "✳ Improvising… (thinking with high effort)\n"
+            "────────────────────────────────────────\n"
+            "❯\n"
+            "  bypass permissions on · esc to interrupt\n"
+        )
+        self.assertEqual(self.mod.detect_pane_effort(active_spinner, vendor="claude"), "high")
+        # Explicit downgrade separated by 4+ blank lines MUST override earlier high banner!
+        downgrade_blank_lines = (
+            "▝▜██████▀  Opus 5.6 with high effort · Claude Ultra\n"
+            "❯ /effort low\n\n\n\n\n"
+            "  ⎿  Set effort level to low\n"
+            "❯\n"
+        )
+        self.assertEqual(self.mod.detect_pane_effort(downgrade_blank_lines, vendor="claude"), "low")
+        # Ambiguous newer /effort command without recognized confirmation MUST invalidate older high banner!
+        ambiguous_effort_cmd = (
+            "▝▜██████▀  Opus 5.6 with high effort · Claude Ultra\n"
+            "❯ /effort\n"
+            "  ⎿  (cancelled)\n"
+            "❯\n"
+        )
+        self.assertEqual(self.mod.detect_pane_effort(ambiguous_effort_cmd, vendor="claude"), "")
+
+        # Known unsupported foreground vendor (`agy`) with historical Codex or Claude scrollback MUST stay UNKNOWN/agy (Council R5 B2a)!
+        agy_over_codex = (
+            "› Ask Codex to do anything\n"
+            "  GPT-6.3-Astra high · ~/projects/demo\n"
+            "Antigravity CLI · Gemini 4 Neon · plan mode\n"
+            "Thinking...\n"
+        )
+        cls_agy_cdx = self.mod.classify_tmux_pane(agy_over_codex, pane_command="agy")
+        self.assertEqual(cls_agy_cdx["state"], "UNKNOWN")
+        self.assertEqual(cls_agy_cdx["vendor"], "agy")
+        agy_over_claude = (
+            "▝▜██████▀  Opus 5.6 with high effort · Claude Ultra\n"
+            "❯\n"
+            "  bypass permissions on (shift+tab to cycle)\n"
+            "Antigravity CLI · Gemini 4 Neon · plan mode\n"
+        )
+        cls_agy_cl = self.mod.classify_tmux_pane(agy_over_claude, pane_command="agy")
+        self.assertEqual(cls_agy_cl["state"], "UNKNOWN")
+        self.assertEqual(cls_agy_cl["vendor"], "agy")
+        # Conflicting foreground command (`claude` over historical Codex idle) MUST NOT authorize codex!
+        cls_cl_over_cdx = self.mod.classify_tmux_pane(
+            "› Ask Codex to do anything\n  GPT-6.3-Astra high · ~/projects/demo\n",
+            pane_command="claude",
+        )
+        self.assertEqual(cls_cl_over_cdx["state"], "UNKNOWN")
+        self.assertEqual(cls_cl_over_cdx["vendor"], "claude")
+
+        # Wrapped active Claude spinner footer & standalone `esc to interrupt` MUST override stale high banner (Council R5 B2b)!
+        wrapped_low_spinner = (
+            "▝▜██████▀  Opus 5.6 with high effort · Claude Ultra\n"
+            "✳ Improvising… (thinking with low effort)\n"
+            "────────────────────────────────────────\n"
+            "❯\n"
+            "  bypass permissions on ·\n"
+            "  esc to interrupt\n"
+        )
+        self.assertEqual(self.mod.classify_tmux_pane(wrapped_low_spinner, pane_command="claude")["state"], "WORKING")
+        self.assertEqual(self.mod.detect_pane_effort(wrapped_low_spinner, vendor="claude"), "low")
+        standalone_interrupt_low = (
+            "▝▜██████▀  Opus 5.6 with high effort · Claude Ultra\n"
+            "✳ Improvising… (thinking with low effort)\n"
+            "❯\n"
+            "  esc to interrupt\n"
+        )
+        self.assertEqual(self.mod.detect_pane_effort(standalone_interrupt_low, vendor="claude"), "low")
+        # Contradictory newer spinner that cannot be validated as active MUST fail closed instead of restoring stale high banner!
+        contradictory_unvalidated_spinner = (
+            "▝▜██████▀  Opus 5.6 with high effort · Claude Ultra\n"
+            "✳ Improvising… (thinking with low effort)\n"
+            "● Done.\n"
+            "❯\n"
+            "  bypass permissions on (shift+tab to cycle)\n"
+        )
+        self.assertEqual(self.mod.detect_pane_effort(contradictory_unvalidated_spinner, vendor="claude"), "")
+        # Ordinal satisfaction: xhigh/max satisfies high; default/medium does NOT satisfy high!
+        self.assertTrue(self.mod.effort_satisfies("xhigh", "high"))
+        self.assertTrue(self.mod.effort_satisfies("max", "high"))
+        self.assertTrue(self.mod.effort_satisfies("high", "high"))
+        self.assertFalse(self.mod.effort_satisfies("default", "high"))
+        self.assertFalse(self.mod.effort_satisfies("medium", "high"))
+        self.assertFalse(self.mod.effort_satisfies("", "high"))
+
         # Active bottom numbered-menu parser unit invariants (R5-B2 / M1 / M3):
         # 1. Real Codex approval prompt with "Press enter to confirm or esc to cancel" footer & status bar MUST parse!
         codex_real_modal = (
@@ -400,7 +650,7 @@ Enter to select · Esc to cancel
         self.assertEqual(cls_c["state"], "RATE_LIMITED")
         self.assertEqual(cls_c["vendor"], "claude")
 
-        # 3. Gemini / Agy RESOURCE_EXHAUSTED banner -> RATE_LIMITED (agy)
+        # 3. Gemini / Agy RESOURCE_EXHAUSTED banner -> RATE_LIMITED (agy), including over historical Codex/Claude scrollback (Council R6 B2a)
         agy_limit = (
             "ERROR: RESOURCE_EXHAUSTED: You have exhausted your capacity\n"
             "Gemini 4 Neon · Antigravity\n"
@@ -408,6 +658,131 @@ Enter to select · Esc to cancel
         cls_g = self.mod.classify_tmux_pane(agy_limit, pane_command="agy")
         self.assertEqual(cls_g["state"], "RATE_LIMITED")
         self.assertEqual(cls_g["vendor"], "agy")
+        agy_limit_over_codex = (
+            "› Ask Codex to do anything\n"
+            "  GPT-6.3-Astra high · ~/projects/demo\n"
+            + agy_limit
+        )
+        cls_gc = self.mod.classify_tmux_pane(agy_limit_over_codex, pane_command="agy")
+        self.assertEqual(cls_gc["state"], "RATE_LIMITED")
+        self.assertEqual(cls_gc["vendor"], "agy")
+        self.assertEqual(self.mod.classify_tmux_pane(agy_limit_over_codex)["vendor"], "agy")
+        self.assertEqual(self.mod.detect_pane_effort(agy_limit_over_codex), "")
+        self.assertEqual(self.mod.detect_pane_effort(agy_limit_over_codex, vendor="agy"), "")
+        self.assertEqual(self.mod.detect_pane_effort(agy_limit_over_codex, vendor="codex"), "")
+        agy_limit_over_claude = (
+            "▝▜██████▀  Opus 5.6 with high effort · Claude Ultra\n"
+            "❯\n"
+            "  bypass permissions on (shift+tab to cycle)\n"
+            + agy_limit
+        )
+        cls_gl = self.mod.classify_tmux_pane(agy_limit_over_claude, pane_command="agy")
+        self.assertEqual(cls_gl["state"], "RATE_LIMITED")
+        self.assertEqual(cls_gl["vendor"], "agy")
+        self.assertEqual(self.mod.classify_tmux_pane(agy_limit_over_claude)["vendor"], "agy")
+        self.assertEqual(self.mod.detect_pane_effort(agy_limit_over_claude), "")
+        self.assertEqual(self.mod.detect_pane_effort(agy_limit_over_claude, vendor="agy"), "")
+        # Even without an Antigravity footer line:
+        # - recognized foreground pane_command="agy" owns RATE_LIMITED (agy),
+        # - empty or wrapper pane_command ("python3") MUST NOT inherit pre-quota Claude/Codex context (returns unknown),
+        # - recognized foreground pane_command="claude"/"codex" preserves vendor diagnostics,
+        # - and pre-quota effort evidence MUST NOT survive the intervening quota boundary until re-corroborated.
+        bare_rl_over_claude = (
+            "▝▜██████▀  Opus 5.6 with high effort · Claude Ultra\n"
+            "❯\n"
+            "  bypass permissions on (shift+tab to cycle)\n"
+            "ERROR: RESOURCE_EXHAUSTED: You have exhausted your capacity\n"
+        )
+        cls_bare_rl = self.mod.classify_tmux_pane(bare_rl_over_claude, pane_command="agy")
+        self.assertEqual(cls_bare_rl["state"], "RATE_LIMITED")
+        self.assertEqual(cls_bare_rl["vendor"], "agy")
+        for wr_cmd in ("", "python3"):
+            cls_wr = self.mod.classify_tmux_pane(bare_rl_over_claude, pane_command=wr_cmd)
+            self.assertEqual(cls_wr["state"], "RATE_LIMITED", f"cmd={wr_cmd!r}")
+            self.assertEqual(cls_wr["vendor"], "unknown", f"cmd={wr_cmd!r}")
+        cls_cl_fg = self.mod.classify_tmux_pane(bare_rl_over_claude, pane_command="claude")
+        self.assertEqual(cls_cl_fg["state"], "RATE_LIMITED")
+        self.assertEqual(cls_cl_fg["vendor"], "claude")
+        self.assertEqual(self.mod.detect_pane_effort(bare_rl_over_claude), "")
+        self.assertEqual(self.mod.detect_pane_effort(bare_rl_over_claude, vendor="claude"), "")
+        self.assertEqual(
+            self.mod.detect_pane_effort(
+                bare_rl_over_claude + "❯ /effort high\nSet effort level to high\n",
+                vendor="claude",
+            ),
+            "high",
+        )
+
+        bare_rl_over_codex = (
+            "› Ask Codex to do anything\n"
+            "  GPT-6.3-Astra high · ~/projects/demo\n"
+            "ERROR: RESOURCE_EXHAUSTED: You have exhausted your capacity\n"
+        )
+        self.assertEqual(self.mod.classify_tmux_pane(bare_rl_over_codex, pane_command="agy")["vendor"], "agy")
+        for wr_cmd in ("", "python3"):
+            cls_wcx = self.mod.classify_tmux_pane(bare_rl_over_codex, pane_command=wr_cmd)
+            self.assertEqual(cls_wcx["state"], "RATE_LIMITED", f"cmd={wr_cmd!r}")
+            self.assertEqual(cls_wcx["vendor"], "unknown", f"cmd={wr_cmd!r}")
+        self.assertEqual(self.mod.classify_tmux_pane(bare_rl_over_codex, pane_command="codex")["vendor"], "codex")
+        self.assertEqual(self.mod.detect_pane_effort(bare_rl_over_codex), "")
+        self.assertEqual(self.mod.detect_pane_effort(bare_rl_over_codex, vendor="codex"), "")
+
+        # 3b. Paired single-line vs terminal-wrapped multiline quota boundaries MUST invalidate pre-quota effort identically (Council R8 B2a)
+        claude_unwrapped_rl = (
+            "▝▜██████▀  Opus 5.6 with high effort · Claude Ultra\n"
+            "✕ You've hit your limit · resets 2pm\n"
+            "❯\n"
+            "bypass permissions on (shift+tab to cycle)\n"
+        )
+        claude_wrapped_rl = (
+            "▝▜██████▀  Opus 5.6 with high effort · Claude Ultra\n"
+            "✕ You've hit your\n"
+            "limit · resets 2pm\n"
+            "❯\n"
+            "bypass permissions on (shift+tab to cycle)\n"
+        )
+        for label, fx in (("claude_unwrapped", claude_unwrapped_rl), ("claude_wrapped", claude_wrapped_rl)):
+            for cmd in ("claude", "python3", ""):
+                cls_f = self.mod.classify_tmux_pane(fx, pane_command=cmd)
+                self.assertEqual(cls_f["state"], "RATE_LIMITED", f"{label} cmd={cmd!r}")
+                self.assertEqual(cls_f["vendor"], "claude", f"{label} cmd={cmd!r}")
+            self.assertEqual(self.mod.detect_pane_effort(fx), "", label)
+            self.assertEqual(self.mod.detect_pane_effort(fx, vendor="claude"), "", label)
+            self.assertEqual(
+                self.mod.detect_pane_effort(fx + "❯ /effort high\nSet effort level to high\n", vendor="claude"),
+                "high",
+                f"{label} fresh post-quota /effort",
+            )
+
+        codex_unwrapped_rl = (
+            "› Ask Codex to do anything\n"
+            "  GPT-6.3-Astra high · ~/projects/demo\n"
+            "ERROR: Request to upstream model endpoint failed with HTTP status 429 Too Many Requests\n"
+        )
+        codex_wrapped_rl = (
+            "› Ask Codex to do anything\n"
+            "  GPT-6.3-Astra high · ~/projects/demo\n"
+            "ERROR: Request to upstream model endpoint failed with HTTP status 429 Too Many\n"
+            "Requests\n"
+        )
+        for label, fx in (("codex_unwrapped", codex_unwrapped_rl), ("codex_wrapped", codex_wrapped_rl)):
+            cls_cdx = self.mod.classify_tmux_pane(fx, pane_command="codex")
+            self.assertEqual(cls_cdx["state"], "RATE_LIMITED", label)
+            self.assertEqual(cls_cdx["vendor"], "codex", label)
+            for wr_cmd in ("python3", ""):
+                cls_w = self.mod.classify_tmux_pane(fx, pane_command=wr_cmd)
+                self.assertEqual(cls_w["state"], "RATE_LIMITED", f"{label} cmd={wr_cmd!r}")
+                self.assertEqual(cls_w["vendor"], "unknown", f"{label} cmd={wr_cmd!r}")
+            self.assertEqual(self.mod.detect_pane_effort(fx), "", label)
+            self.assertEqual(self.mod.detect_pane_effort(fx, vendor="codex"), "", label)
+            self.assertEqual(
+                self.mod.detect_pane_effort(
+                    fx + "› Ask Codex to do anything\n  GPT-6.3-Astra high · ~/projects/demo\n",
+                    vendor="codex",
+                ),
+                "high",
+                f"{label} fresh post-quota footer",
+            )
 
         # 4. Negative: bare shell with stale 429 output MUST stay UNKNOWN (never false-alarm!)
         self.assertEqual(self.mod.classify_tmux_pane(codex_429_a, pane_command="-zsh")["state"], "UNKNOWN")
@@ -1677,6 +2052,284 @@ Enter to select · Esc to cancel
                         except subprocess.TimeoutExpired:
                             rd_holder.kill()
                             rd_holder.wait()
+
+                    # 7. Effort-level pre-dispatch guard (config default_worker_effort + --require-effort):
+                    eff_slug = json.loads(cfg_f.read_text(encoding="utf-8"))["project_slug"]
+                    eff_def_sess = f"claude-{eff_slug}-effdef"
+                    eff_hi_sess = f"claude-{eff_slug}-effhi"
+                    env_eff = dict(env_post_sig)
+                    env_eff["CONDUCTOR_EPOCH"] = "2"
+                    r_eff_cfg = subprocess.run(
+                        [str(TMUX_SH), "config", "--repo", str(repo), "--set-default-effort", "high"],
+                        env=env_eff, capture_output=True, text=True,
+                    )
+                    self.assertEqual(r_eff_cfg.returncode, 0, r_eff_cfg.stdout + r_eff_cfg.stderr)
+                    self.assertEqual(
+                        json.loads(cfg_f.read_text(encoding="utf-8")).get("default_worker_effort"),
+                        "high",
+                    )
+
+                    # Spawn a fake Claude worker pane showing default (medium) banner -> send MUST fail closed!
+                    r_eff_def = subprocess.run(
+                        [
+                            str(TMUX_SH), "ensure", "--vendor", "claude", "--repo", str(repo),
+                            "--suffix", "effdef",
+                            "--cmd",
+                            "python3 -c 'import time; print(\"▝▜██████▀  Opus 5.6 · Claude Ultra\\n❯\\n  bypass permissions on (shift+tab to cycle)\", flush=True); time.sleep(30)'",
+                        ],
+                        env=env_eff, capture_output=True, text=True,
+                    )
+                    self.assertEqual(r_eff_def.returncode, 0, r_eff_def.stdout + r_eff_def.stderr)
+                    time.sleep(0.5)
+                    r_blk = subprocess.run(
+                        [str(TMUX_SH), "send", "--session", eff_def_sess, "--repo", str(repo), "--text", "hello"],
+                        env=env_eff, capture_output=True, text=True,
+                    )
+                    self.assertNotEqual(r_blk.returncode, 0, "default/medium Claude pane must be blocked when default_worker_effort=high")
+                    self.assertIn("effort is 'default' (required '>=high')", r_blk.stderr)
+
+                    # Explicit override --require-effort any MUST allow sending:
+                    r_ovr = subprocess.run(
+                        [
+                            str(TMUX_SH), "send", "--session", eff_def_sess, "--repo", str(repo),
+                            "--require-effort", "any", "--text", "hello",
+                        ],
+                        env=env_eff, capture_output=True, text=True,
+                    )
+                    self.assertEqual(r_ovr.returncode, 0, r_ovr.stdout + r_ovr.stderr)
+
+                    # Unsupported/unverified vendor pane MUST fail closed under both configured and explicit effort!
+                    eff_unk_sess = f"agy-{eff_slug}-effunk"
+                    r_eff_unk = subprocess.run(
+                        [
+                            str(TMUX_SH), "ensure", "--vendor", "agy", "--repo", str(repo),
+                            "--suffix", "effunk",
+                            "--cmd",
+                            "python3 -c 'import time; print(\"Thinking...\", flush=True); time.sleep(30)'",
+                        ],
+                        env=env_eff, capture_output=True, text=True,
+                    )
+                    self.assertEqual(r_eff_unk.returncode, 0, r_eff_unk.stdout + r_eff_unk.stderr)
+                    time.sleep(0.5)
+                    r_unk_blk = subprocess.run(
+                        [
+                            str(TMUX_SH), "send", "--session", eff_unk_sess, "--repo", str(repo),
+                            "--allow-unknown", "--text", "hello",
+                        ],
+                        env=env_eff, capture_output=True, text=True,
+                    )
+                    self.assertNotEqual(r_unk_blk.returncode, 0, "unsupported vendor must fail closed when effort guard active")
+                    self.assertIn("does not expose a verifiable effort banner", r_unk_blk.stderr)
+
+                    # Unsupported vendor (`agy`) showing RATE_LIMITED over historical Codex or Claude high scrollback MUST fail closed under --allow-unknown!
+                    eff_rl_sess = f"agy-{eff_slug}-effrl"
+                    r_eff_rl = subprocess.run(
+                        [
+                            str(TMUX_SH), "ensure", "--vendor", "agy", "--repo", str(repo),
+                            "--suffix", "effrl",
+                            "--cmd",
+                            "python3 -c 'import time; print(\"› Ask Codex to do anything\\n  GPT-6.3-Astra high · ~/projects/demo\\nERROR: RESOURCE_EXHAUSTED: You have exhausted your capacity\\nGemini 4 Neon · Antigravity\", flush=True); time.sleep(30)'",
+                        ],
+                        env=env_eff, capture_output=True, text=True,
+                    )
+                    self.assertEqual(r_eff_rl.returncode, 0, r_eff_rl.stdout + r_eff_rl.stderr)
+                    time.sleep(0.5)
+                    r_rl_blk = subprocess.run(
+                        [
+                            str(TMUX_SH), "send", "--session", eff_rl_sess, "--repo", str(repo),
+                            "--allow-unknown", "--text", "hello",
+                        ],
+                        env=env_eff, capture_output=True, text=True,
+                    )
+                    self.assertNotEqual(r_rl_blk.returncode, 0, "agy RATE_LIMITED over historical Codex high must fail closed even with --allow-unknown")
+                    self.assertIn("vendor 'agy' does not expose a verifiable effort banner", r_rl_blk.stderr)
+
+                    eff_rlc_sess = f"agy-{eff_slug}-effrlc"
+                    r_eff_rlc = subprocess.run(
+                        [
+                            str(TMUX_SH), "ensure", "--vendor", "agy", "--repo", str(repo),
+                            "--suffix", "effrlc",
+                            "--cmd",
+                            "python3 -c 'import time; print(\"▝▜██████▀  Opus 5.6 with high effort · Claude Ultra\\n❯\\n  bypass permissions on (shift+tab to cycle)\\nERROR: RESOURCE_EXHAUSTED: You have exhausted your capacity\\nGemini 4 Neon · Antigravity\", flush=True); time.sleep(30)'",
+                        ],
+                        env=env_eff, capture_output=True, text=True,
+                    )
+                    self.assertEqual(r_eff_rlc.returncode, 0, r_eff_rlc.stdout + r_eff_rlc.stderr)
+                    time.sleep(0.5)
+                    r_rlc_blk = subprocess.run(
+                        [
+                            str(TMUX_SH), "send", "--session", eff_rlc_sess, "--repo", str(repo),
+                            "--allow-unknown", "--text", "hello",
+                        ],
+                        env=env_eff, capture_output=True, text=True,
+                    )
+                    self.assertNotEqual(r_rlc_blk.returncode, 0, "agy RATE_LIMITED over historical Claude high must fail closed even with --allow-unknown")
+                    self.assertIn("vendor 'agy' does not expose a verifiable effort banner", r_rlc_blk.stderr)
+
+                    # Bare quota error (NO Antigravity footer, running under wrapper python3) over historical Claude/Codex high
+                    # MUST NOT inherit historical vendor or effort under --allow-unknown!
+                    eff_rlb_sess = f"agy-{eff_slug}-effrlb"
+                    r_eff_rlb = subprocess.run(
+                        [
+                            str(TMUX_SH), "ensure", "--vendor", "agy", "--repo", str(repo),
+                            "--suffix", "effrlb",
+                            "--cmd",
+                            "python3 -c 'import time; print(\"▝▜██████▀  Opus 5.6 with high effort · Claude Ultra\\n❯\\n  bypass permissions on (shift+tab to cycle)\\nERROR: RESOURCE_EXHAUSTED: You have exhausted your capacity\", flush=True); time.sleep(30)'",
+                        ],
+                        env=env_eff, capture_output=True, text=True,
+                    )
+                    self.assertEqual(r_eff_rlb.returncode, 0, r_eff_rlb.stdout + r_eff_rlb.stderr)
+                    time.sleep(0.5)
+                    r_rlb_blk = subprocess.run(
+                        [
+                            str(TMUX_SH), "send", "--session", eff_rlb_sess, "--repo", str(repo),
+                            "--allow-unknown", "--text", "hello",
+                        ],
+                        env=env_eff, capture_output=True, text=True,
+                    )
+                    self.assertNotEqual(r_rlb_blk.returncode, 0, "bare quota error over historical Claude high under wrapper cmd must fail closed")
+                    self.assertIn("vendor 'unknown' does not expose a verifiable effort banner", r_rlb_blk.stderr)
+
+                    # Claude's own post-quota footer corroborates vendor='claude', yet pre-quota effort MUST be invalidated across wrapped/unwrapped quota boundaries!
+                    eff_rlcl_sess = f"claude-{eff_slug}-effrlcl"
+                    r_eff_rlcl = subprocess.run(
+                        [
+                            str(TMUX_SH), "ensure", "--vendor", "claude", "--repo", str(repo),
+                            "--suffix", "effrlcl",
+                            "--cmd",
+                            "python3 -c 'import time; print(\"▝▜██████▀  Opus 5.6 with high effort · Claude Ultra\\n✕ You\\x27ve hit your\\nlimit · resets 2pm\\n❯\\n  bypass permissions on (shift+tab to cycle)\", flush=True); time.sleep(30)'",
+                        ],
+                        env=env_eff, capture_output=True, text=True,
+                    )
+                    self.assertEqual(r_eff_rlcl.returncode, 0, r_eff_rlcl.stdout + r_eff_rlcl.stderr)
+                    time.sleep(0.5)
+                    r_rlcl_blk = subprocess.run(
+                        [
+                            str(TMUX_SH), "send", "--session", eff_rlcl_sess, "--repo", str(repo),
+                            "--allow-unknown", "--text", "hello",
+                        ],
+                        env=env_eff, capture_output=True, text=True,
+                    )
+                    self.assertNotEqual(r_rlcl_blk.returncode, 0, "pre-quota Claude effort must not survive wrapped quota boundary under --allow-unknown")
+                    self.assertIn("effort is 'unverified' (required '>=high')", r_rlcl_blk.stderr)
+
+                    # Spawn a fake Claude worker pane showing explicit max effort banner -> ordinal >= high MUST pass!
+                    r_eff_hi = subprocess.run(
+                        [
+                            str(TMUX_SH), "ensure", "--vendor", "claude", "--repo", str(repo),
+                            "--suffix", "effhi",
+                            "--cmd",
+                            "python3 -c 'import time; print(\"▝▜██████▀  Opus 5.6 with max effort · Claude Ultra\\n❯\\n  bypass permissions on (shift+tab to cycle)\", flush=True); time.sleep(30)'",
+                        ],
+                        env=env_eff, capture_output=True, text=True,
+                    )
+                    self.assertEqual(r_eff_hi.returncode, 0, r_eff_hi.stdout + r_eff_hi.stderr)
+                    time.sleep(0.5)
+                    r_ok = subprocess.run(
+                        [str(TMUX_SH), "send", "--session", eff_hi_sess, "--repo", str(repo), "--text", "hello"],
+                        env=env_eff, capture_output=True, text=True,
+                    )
+                    self.assertEqual(r_ok.returncode, 0, r_ok.stdout + r_ok.stderr)
+                    self.assertIn("effort=max", r_ok.stdout)
+
+                    # Spawn a fake Codex worker pane showing live footer high effort -> MUST pass!
+                    eff_cdx_sess = f"codex-{eff_slug}-effcdx"
+                    r_eff_cdx = subprocess.run(
+                        [
+                            str(TMUX_SH), "ensure", "--vendor", "codex", "--repo", str(repo),
+                            "--suffix", "effcdx",
+                            "--cmd",
+                            "python3 -c 'import time; print(\"› Ask Codex to do anything\\n  GPT-6.3-Astra xhigh · ~/projects/demo · ? for shortcuts\", flush=True); time.sleep(30)'",
+                        ],
+                        env=env_eff, capture_output=True, text=True,
+                    )
+                    self.assertEqual(r_eff_cdx.returncode, 0, r_eff_cdx.stdout + r_eff_cdx.stderr)
+                    time.sleep(0.5)
+                    r_cdx_ok = subprocess.run(
+                        [str(TMUX_SH), "send", "--session", eff_cdx_sess, "--repo", str(repo), "--text", "hello"],
+                        env=env_eff, capture_output=True, text=True,
+                    )
+                    self.assertEqual(r_cdx_ok.returncode, 0, r_cdx_ok.stdout + r_cdx_ok.stderr)
+                    self.assertIn("effort=xhigh", r_cdx_ok.stdout)
+
+                    # --clear returning to a bare shell MUST fail closed even with --allow-unknown (GPT R2 B1)!
+                    eff_clr_sess = f"claude-{eff_slug}-effclr"
+                    r_eff_clr = subprocess.run(
+                        [
+                            str(TMUX_SH), "ensure", "--vendor", "claude", "--repo", str(repo),
+                            "--suffix", "effclr",
+                            "--cmd",
+                            "python3 -c 'import sys,time; print(\"▝▜██████▀  Opus 5.6 with high effort · Claude Ultra\\n❯\\n  bypass permissions on (shift+tab to cycle)\", flush=True); line=sys.stdin.readline(); print(\"\\nuser@host ~ % \", flush=True); time.sleep(30)'",
+                        ],
+                        env=env_eff, capture_output=True, text=True,
+                    )
+                    self.assertEqual(r_eff_clr.returncode, 0, r_eff_clr.stdout + r_eff_clr.stderr)
+                    time.sleep(0.5)
+                    r_clr_blk = subprocess.run(
+                        [
+                            str(TMUX_SH), "send", "--session", eff_clr_sess, "--repo", str(repo),
+                            "--clear", "--allow-unknown", "--text", "hello",
+                        ],
+                        env=env_eff, capture_output=True, text=True,
+                    )
+                    self.assertNotEqual(r_clr_blk.returncode, 0, "--clear returning to non-IDLE/shell MUST fail closed even with --allow-unknown")
+                    self.assertIn("did not return to IDLE after /clear", r_clr_blk.stderr)
+
+                    # --clear with delayed readiness (stays WORKING for 1.4s past initial 1.0s sleep, then redraws clean IDLE high in-place) MUST succeed!
+                    eff_delay_sess = f"claude-{eff_slug}-effdly"
+                    dly_received = td_path / "effdly_received.txt"
+                    dly_script = td_path / "effdly.py"
+                    dly_script.write_text(
+                        "import pathlib, sys, time\n"
+                        "sys.stdout.write('\\x1b[H\\x1b[2J▝▜██████▀  Opus 5.6 with high effort · Claude Ultra\\n❯\\n  bypass permissions on (shift+tab to cycle)\\n')\n"
+                        "sys.stdout.flush()\n"
+                        "_ = sys.stdin.readline()\n"
+                        "sys.stdout.write('\\x1b[H\\x1b[2J✳ Clearing… (1s)\\n❯\\n  bypass permissions on · esc to interrupt\\n')\n"
+                        "sys.stdout.flush()\n"
+                        "time.sleep(1.4)\n"
+                        "sys.stdout.write('\\x1b[H\\x1b[2J▝▜██████▀  Opus 5.6 with high effort · Claude Ultra\\n❯\\n  bypass permissions on (shift+tab to cycle)\\n')\n"
+                        "sys.stdout.flush()\n"
+                        "got = sys.stdin.readline()\n"
+                        f"pathlib.Path({json.dumps(str(dly_received))}).write_text(got, encoding='utf-8')\n"
+                        "time.sleep(30)\n",
+                        encoding="utf-8",
+                    )
+                    r_eff_dly = subprocess.run(
+                        [
+                            str(TMUX_SH), "ensure", "--vendor", "claude", "--repo", str(repo),
+                            "--suffix", "effdly",
+                            "--cmd", f"python3 {shlex.quote(str(dly_script))}",
+                        ],
+                        env=env_eff, capture_output=True, text=True,
+                    )
+                    self.assertEqual(r_eff_dly.returncode, 0, r_eff_dly.stdout + r_eff_dly.stderr)
+                    time.sleep(0.5)
+                    r_dly_ok = subprocess.run(
+                        [
+                            str(TMUX_SH), "send", "--session", eff_delay_sess, "--repo", str(repo),
+                            "--clear", "--text", "hello-after-delay",
+                        ],
+                        env=env_eff, capture_output=True, text=True,
+                    )
+                    self.assertEqual(r_dly_ok.returncode, 0, r_dly_ok.stdout + r_dly_ok.stderr)
+                    self.assertIn("effort=high", r_dly_ok.stdout)
+                    dl_dly = time.monotonic() + 3.0
+                    while time.monotonic() < dl_dly and not dly_received.exists():
+                        time.sleep(0.1)
+                    self.assertTrue(dly_received.exists(), "delayed-readiness worker never received pasted brief")
+                    self.assertIn("hello-after-delay", dly_received.read_text(encoding="utf-8"))
+
+                    # Malformed config.json MUST fail closed rather than silently disabling the effort guard!
+                    orig_cfg = cfg_f.read_text(encoding="utf-8")
+                    try:
+                        cfg_f.write_text("{broken json\n", encoding="utf-8")
+                        r_bad_cfg = subprocess.run(
+                            [str(TMUX_SH), "send", "--session", eff_hi_sess, "--repo", str(repo), "--text", "hello"],
+                            env=env_eff, capture_output=True, text=True,
+                        )
+                        self.assertNotEqual(r_bad_cfg.returncode, 0, "malformed config.json must fail closed")
+                    finally:
+                        cfg_f.write_text(orig_cfg, encoding="utf-8")
                 finally:
                     subprocess.run(["tmux", "kill-server"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 

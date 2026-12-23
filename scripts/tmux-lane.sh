@@ -5,10 +5,11 @@
 #   slug   [--repo <dir>] [--set <slug>]
 #   config [--repo <dir>] [--set-slug <slug>] [--set-coordinator-session <name>]
 #          [--set-coordinator-vendor <agy|claude|codex>] [--set-heavy-lock <cmd>]
-#          [--set-specialists <csv>] [--protocol-version <N>]
+#          [--set-specialists <csv>] [--set-default-effort <lvl|"">] [--protocol-version <N>]
 #   ensure --vendor <agy|claude|codex> [--repo <dir>] [--slug <slug>] [--suffix <suf>]
 #          [--cwd <dir>] [--cmd <startup_cmd>] [--run-id <id>]
-#   send   --session <name> (--text <msg> | --file <path>) [--repo <dir>] [--clear] [--allow-unknown]
+#   send   --session <name> (--text <msg> | --file <path>) [--repo <dir>] [--clear]
+#          [--require-effort <lvl|any>] [--allow-unknown]
 #   peek   --session <name> [--lines <N>]
 #   answer --session <name> --choice <N|y|n> [--vendor <auto|codex|claude>] [--repo <dir>]
 #   list               [--repo <dir>] [--slug <slug>] [--workers-only]
@@ -279,8 +280,8 @@ PY
 }
 
 cmd_config() {
-  local repo="." set_slug="" set_coord="" set_vendor="" set_heavy="" set_specs="" set_proto=""
-  local set_slug_flag=0 set_coord_flag=0 set_vendor_flag=0 set_heavy_flag=0 set_specs_flag=0 set_proto_flag=0
+  local repo="." set_slug="" set_coord="" set_vendor="" set_heavy="" set_specs="" set_proto="" set_effort=""
+  local set_slug_flag=0 set_coord_flag=0 set_vendor_flag=0 set_heavy_flag=0 set_specs_flag=0 set_proto_flag=0 set_effort_flag=0
   local mutating=0
   while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -290,6 +291,7 @@ cmd_config() {
       --set-coordinator-vendor) [[ $# -ge 2 ]] || die "missing --set-coordinator-vendor value"; set_vendor="$2"; set_vendor_flag=1; mutating=1; shift 2 ;;
       --set-heavy-lock) [[ $# -ge 2 ]] || die "missing --set-heavy-lock value (pass \"\" to clear)"; set_heavy="$2"; set_heavy_flag=1; mutating=1; shift 2 ;;
       --set-specialists) [[ $# -ge 2 ]] || die "missing --set-specialists value (pass \"\" to clear)"; set_specs="$2"; set_specs_flag=1; mutating=1; shift 2 ;;
+      --set-default-effort) [[ $# -ge 2 ]] || die "missing --set-default-effort value (low|medium|high|xhigh|max or \"\" to clear)"; set_effort="$2"; set_effort_flag=1; mutating=1; shift 2 ;;
       --protocol-version) [[ $# -ge 2 ]] || die "missing --protocol-version value"; set_proto="$2"; set_proto_flag=1; mutating=1; shift 2 ;;
       *) die "unknown arg for config: $1" ;;
     esac
@@ -304,6 +306,12 @@ cmd_config() {
     case "$set_vendor" in
       agy|claude|codex) ;;
       *) die "--set-coordinator-vendor must be agy|claude|codex (or \"\" to clear)" ;;
+    esac
+  fi
+  if [[ "$set_effort_flag" -eq 1 && -n "$set_effort" ]]; then
+    case "$set_effort" in
+      low|medium|high|xhigh|max) ;;
+      *) die "--set-default-effort must be low|medium|high|xhigh|max (or \"\" to clear)" ;;
     esac
   fi
   if [[ "$set_proto_flag" -eq 1 && ! "$set_proto" =~ ^[0-9]+$ ]]; then
@@ -328,7 +336,8 @@ cmd_config() {
       "$set_vendor_flag" "$set_vendor" \
       "$set_heavy_flag" "$set_heavy" \
       "$set_specs_flag" "$set_specs" \
-      "$set_proto_flag" "$set_proto" <<'PY'
+      "$set_proto_flag" "$set_proto" \
+      "$set_effort_flag" "$set_effort" <<'PY'
 import sys
 from pathlib import Path
 sys.path.insert(0, sys.argv[1])
@@ -342,7 +351,8 @@ import conductor_lib as cl
     heavy_f, set_heavy,
     specs_f, set_specs,
     proto_f, set_proto,
-) = sys.argv[2:16]
+    effort_f, set_effort,
+) = sys.argv[2:18]
 p = Path(cfg_s)
 
 def _upd(data, _existed):
@@ -365,6 +375,8 @@ def _upd(data, _existed):
         data["heavy_lock_cmd"] = cl.sanitize_single_line(set_heavy)
     if specs_f == "1":
         data["specialists"] = [cl.sanitize_single_line(s) for s in set_specs.split(",") if cl.sanitize_single_line(s)]
+    if effort_f == "1":
+        data["default_worker_effort"] = set_effort.strip().lower()
     return True, None
 
 try:
@@ -509,7 +521,7 @@ cmd_ensure() {
 
 cmd_send() {
   check_recursion_depth
-  local sess="" text="" file="" repo="." do_clear=0 allow_self=0 allow_unknown=0
+  local sess="" text="" file="" repo="." do_clear=0 allow_self=0 allow_unknown=0 req_effort="" req_effort_explicit=0
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --session) [[ $# -ge 2 ]] || die "missing --session value"; sess="$2"; shift 2 ;;
@@ -517,6 +529,7 @@ cmd_send() {
       --file) [[ $# -ge 2 ]] || die "missing --file value"; file="$2"; shift 2 ;;
       --repo) [[ $# -ge 2 ]] || die "missing --repo value"; repo="$2"; shift 2 ;;
       --clear) do_clear=1; shift ;;
+      --require-effort) [[ $# -ge 2 ]] || die "missing --require-effort value"; req_effort="$2"; req_effort_explicit=1; shift 2 ;;
       --allow-unknown) allow_unknown=1; shift ;;
       --allow-self) allow_self=1; shift ;;
       *) die "unknown arg for send: $1" ;;
@@ -526,15 +539,37 @@ cmd_send() {
   if [[ -z "$text" && -z "$file" ]]; then
     die "either --text or --file is required"
   fi
+  if [[ "$req_effort_explicit" -eq 1 ]]; then
+    req_effort="$(printf '%s' "$req_effort" | tr '[:upper:]' '[:lower:]')"
+    case "$req_effort" in
+      any|low|medium|high|xhigh|max) ;;
+      *) die "--require-effort must be low|medium|high|xhigh|max|any (got '$req_effort')" ;;
+    esac
+  else
+    local cfg_path
+    cfg_path="$(resolve_config_path "$repo")"
+    if [[ -f "$cfg_path" ]]; then
+      req_effort="$(python3 -I -B - "$SCRIPT_DIR" "$cfg_path" <<'PY'
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import conductor_lib as cl
+cfg = cl.load_config(Path(sys.argv[2]), strict=True)
+print(cfg.get("default_worker_effort", ""))
+PY
+)" || die "invalid conductor config at $cfg_path; refusing to disable effort guard"
+    fi
+  fi
   check_epoch_fence "$repo"
   verify_worker_target "$sess" "$repo" "$allow_self"
 
-  local pre_cap pre_cmd pre_cls pre_state pre_reason
+  local pre_cap pre_cmd pre_cls pre_state pre_reason pre_vendor
   pre_cap="$(tmux capture-pane -t "=$sess:" -p -S -45 2>/dev/null || true)"
   pre_cmd="$(tmux display-message -p -t "=$sess:" '#{pane_current_command}' 2>/dev/null || true)"
   pre_cls="$(printf '%s' "$pre_cap" | python3 -I -B "$WATCH_PY" --classify-stdin --pane-command="$pre_cmd")"
   pre_state="$(python3 -I -B -c 'import json,sys; print(json.loads(sys.argv[1]).get("state","UNKNOWN"))' "$pre_cls")"
   pre_reason="$(python3 -I -B -c 'import json,sys; print(json.loads(sys.argv[1]).get("reason",""))' "$pre_cls")"
+  pre_vendor="$(python3 -I -B -c 'import json,sys; print(json.loads(sys.argv[1]).get("vendor","unknown"))' "$pre_cls")"
 
   # Fail-closed send guard: allow ONLY IDLE or WORKING unless --allow-unknown is explicitly passed after peek!
   if [[ "$pre_state" == "WAITING_INPUT" ]]; then
@@ -550,11 +585,87 @@ cmd_send() {
     exit 1
   fi
 
+  local eff_vendor="$pre_vendor"
+  local auth_cap="$pre_cap"
   if [[ "$do_clear" -eq 1 ]]; then
     tmux send-keys -t "=$sess:" -l "/clear"
     sleep 0.2
     tmux send-keys -t "=$sess:" Enter
     sleep 1.0
+    # Re-classify the post-clear pane unconditionally (never inherit pre-clear vendor or bypass with --allow-unknown).
+    # Validate readiness, vendor, and post-clear effort from the exact same fresh capture.
+    local clr_try post_cap post_cmd post_cls post_state post_reason post_vendor
+    post_cap=""
+    post_state="UNKNOWN"
+    post_reason="post_clear_timeout"
+    post_vendor="unknown"
+    for clr_try in 1 2 3 4 5; do
+      # Capture ONLY the live visible viewport (no `-S -45` scrollback) so pre-clear banners
+      # or cleared-screen `esc to interrupt` spinners pushed into tmux history cannot leak into post-clear state or effort.
+      post_cap="$(tmux capture-pane -t "=$sess:" -p 2>/dev/null || true)"
+      post_cmd="$(tmux display-message -p -t "=$sess:" '#{pane_current_command}' 2>/dev/null || true)"
+      post_cls="$(printf '%s' "$post_cap" | python3 -I -B "$WATCH_PY" --classify-stdin --pane-command="$post_cmd")"
+      post_state="$(python3 -I -B -c 'import json,sys; print(json.loads(sys.argv[1]).get("state","UNKNOWN"))' "$post_cls")"
+      post_reason="$(python3 -I -B -c 'import json,sys; print(json.loads(sys.argv[1]).get("reason",""))' "$post_cls")"
+      post_vendor="$(python3 -I -B -c 'import json,sys; print(json.loads(sys.argv[1]).get("vendor","unknown"))' "$post_cls")"
+      if [[ "$post_state" == "IDLE" ]]; then
+        break
+      fi
+      if [[ "$post_state" == "WAITING_INPUT" ]]; then
+        echo "ERROR: session '$sess' entered WAITING_INPUT after /clear (reason=$post_reason); refusing to paste brief." >&2
+        exit 1
+      fi
+      sleep 0.3
+    done
+    if [[ "$post_state" != "IDLE" ]]; then
+      echo "ERROR: session '$sess' did not return to IDLE after /clear (state=$post_state reason=$post_reason); refusing to paste brief." >&2
+      exit 1
+    fi
+    eff_vendor="$post_vendor"
+    auth_cap="$post_cap"
+  fi
+
+  # Single unified fail-closed effort-enforcement path (shared by normal and --clear sends).
+  # Only '--require-effort any' (or empty config with no flag) disables enforcement.
+  local det_effort=""
+  if [[ -n "$req_effort" && "$req_effort" != "any" ]]; then
+    if [[ "$eff_vendor" != "claude" && "$eff_vendor" != "codex" ]]; then
+      echo "ERROR: session '$sess' vendor '$eff_vendor' does not expose a verifiable effort banner (required '$req_effort'); refusing to dispatch brief. Pass --require-effort any to override intentionally." >&2
+      exit 1
+    fi
+    if [[ "$do_clear" -eq 1 ]]; then
+      # Use the exact post-clear capture verified IDLE above (no pre-clear scrollback inheritance).
+      det_effort="$(printf '%s' "$auth_cap" | python3 -I -B "$WATCH_PY" --detect-effort-stdin --vendor "$eff_vendor")"
+    elif [[ "$eff_vendor" == "codex" ]]; then
+      # Use the exact live capture verified above (Codex footer lives below active prompt).
+      det_effort="$(printf '%s' "$auth_cap" | python3 -I -B "$WATCH_PY" --detect-effort-stdin --vendor "$eff_vendor")"
+    else
+      # Claude startup banner may sit above the bottom 45 lines; capture bounded scrollback and re-verify readiness & vendor on its tail.
+      local eff_cap eff_cmd eff_cls eff_state eff_vendor_now
+      eff_cap="$(tmux capture-pane -t "=$sess:" -p -S -400 2>/dev/null || true)"
+      eff_cmd="$(tmux display-message -p -t "=$sess:" '#{pane_current_command}' 2>/dev/null || true)"
+      eff_cls="$(printf '%s' "$eff_cap" | tail -n 45 | python3 -I -B "$WATCH_PY" --classify-stdin --pane-command="$eff_cmd")"
+      eff_state="$(python3 -I -B -c 'import json,sys; print(json.loads(sys.argv[1]).get("state","UNKNOWN"))' "$eff_cls")"
+      eff_vendor_now="$(python3 -I -B -c 'import json,sys; print(json.loads(sys.argv[1]).get("vendor","unknown"))' "$eff_cls")"
+      if [[ "$eff_state" == "WAITING_INPUT" || ( "$eff_state" != "IDLE" && "$eff_state" != "WORKING" && "$allow_unknown" -ne 1 ) || "$eff_vendor_now" != "claude" ]]; then
+        echo "ERROR: session '$sess' changed to state=$eff_state vendor=$eff_vendor_now before dispatch; refusing send." >&2
+        exit 1
+      fi
+      det_effort="$(printf '%s' "$eff_cap" | python3 -I -B "$WATCH_PY" --detect-effort-stdin --vendor "$eff_vendor_now")"
+    fi
+    local eff_ok
+    eff_ok="$(python3 -I -B - "$WATCH_PY" "$det_effort" "$req_effort" <<'PY'
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("wl", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+print("1" if mod.effort_satisfies(sys.argv[2], sys.argv[3]) else "0")
+PY
+)"
+    if [[ "$eff_ok" != "1" ]]; then
+      echo "ERROR: session '$sess' ($eff_vendor) effort is '${det_effort:-unverified}' (required '>=$req_effort'); refusing to dispatch brief. Switch effort (e.g. /effort $req_effort), run --clear to refresh banner, restart worker with --effort $req_effort, or pass --require-effort any." >&2
+      exit 1
+    fi
   fi
 
   local buf_name="conductor-send-$$"
@@ -567,7 +678,11 @@ cmd_send() {
   tmux paste-buffer -d -p -b "$buf_name" -t "=$sess:"
   sleep 0.35
   tmux send-keys -t "=$sess:" Enter
-  echo "SENT session=$sess pre_state=$pre_state"
+  if [[ -n "$det_effort" ]]; then
+    echo "SENT session=$sess pre_state=$pre_state effort=$det_effort"
+  else
+    echo "SENT session=$sess pre_state=$pre_state"
+  fi
 }
 
 cmd_peek() {

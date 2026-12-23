@@ -319,7 +319,11 @@ specialists = {cl.sanitize_single_line(str(x), 64) for x in (cfg.get("specialist
 
 def run(cmd, cwd=None, timeout=8):
     try:
-        r = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout)
+        env = None
+        if cmd and cmd[0] == "git":
+            env = dict(os.environ)
+            env["GIT_OPTIONAL_LOCKS"] = "0"
+        r = subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True, timeout=timeout)
         return r.returncode, r.stdout.strip(), r.stderr.strip()
     except FileNotFoundError as e:
         return 127, "", str(e)
@@ -607,6 +611,46 @@ else:
 
 pareto_status = "STALE" if pareto_warnings else "OK"
 
+def probe_rsi():
+    rsi_home_env = os.environ.get("CONDUCTOR_RSI_HOME")
+    rsi_home = (Path.home() / ".agents" / "rsi") if rsi_home_env is None else (Path(rsi_home_env) if rsi_home_env.strip() else None)
+    rsi_py = (rsi_home / "rsi.py") if rsi_home is not None else None
+    rsi_reg = (rsi_home / "registry.json") if rsi_home is not None else None
+    if rsi_py is None or rsi_reg is None or not rsi_py.is_file() or not rsi_reg.is_file():
+        return None
+    try:
+        reg_data = json.loads(rsi_reg.read_text(encoding="utf-8"))
+        matched_proj = next(
+            (
+                k
+                for k, v in (reg_data.get("projects") or {}).items()
+                if Path(str(v.get("path") if isinstance(v, dict) else v)).resolve() == main_root.resolve()
+            ),
+            None,
+        )
+    except Exception:
+        return None
+    if not matched_proj:
+        return None
+    rc_rsi, out_rsi, _ = run([sys.executable, "-I", "-B", str(rsi_py), "--home", str(rsi_home), "should-run"], timeout=5)
+    if rc_rsi != 0 or not out_rsi:
+        return None
+    try:
+        rj = json.loads(out_rsi)
+        if not isinstance(rj, dict) or rj.get("should_run") is not True:
+            return None
+        raw_anoms = rj.get("anomalies")
+        anoms_list = [cl.sanitize_single_line(str(a), 80) for a in raw_anoms if a is not None] if isinstance(raw_anoms, list) else []
+        raw_slices = rj.get("per_project_slices")
+        slices_obj = raw_slices if isinstance(raw_slices, dict) else {}
+        return {
+            "reason": cl.sanitize_single_line(str(rj.get("reason") or "unknown"), 60),
+            "slices": cl.sanitize_single_line(json.dumps(slices_obj, separators=(",", ":")), 120),
+            "anomalies": anoms_list,
+        }
+    except Exception:
+        return None
+
 if mode == "status":
     # Single-page, read-only derived overview (guaranteed <= 40 physical lines, zero second source of truth).
     classify_fn = None
@@ -622,6 +666,19 @@ if mode == "status":
 
     raw_lines = []
     raw_lines.append(f"=== Conductor Status: project={slug} coord={coord_session} ({coord_vendor}) ===")
+    # Surface unified RSI + rotation red lights at line 2 (above 40-line cap); silent when healthy.
+    red_lights = []
+    if os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "").strip():
+        rc_rot, out_rot, _ = run(["bash", str(Path(script_dir) / "state-ledger.sh"), "rotation-status", "--repo", str(main_root)], timeout=5)
+        if rc_rot == 0 and out_rot:
+            m_rot = re.search(r"ROTATION_STATUS=(ROTATE_SOON|ROTATE_NOW)\b(?:.*?compactions=(\d+))?", out_rot)
+            if m_rot:
+                red_lights.append(f"{m_rot.group(1)}(compactions={m_rot.group(2) or '?'})")
+    rsi_info = probe_rsi()
+    if rsi_info and rsi_info["anomalies"]:
+        red_lights.append("RSI:" + ",".join(rsi_info["anomalies"][:4]))
+    if red_lights:
+        raw_lines.append("RED_LIGHTS: " + " | ".join(red_lights))
     raw_lines.append(
         f"main={cl.sanitize_single_line(def_branch, 32)}@{def_sha[:12]} (recorded={recorded_sha or 'NONE'}) | ledger={status} ({line_count}/{max_lines}) | pareto={pareto_status} (legacy={legacy_debt_lines})"
     )
@@ -686,41 +743,11 @@ if mode == "status":
 
 print(f"LEDGER_STATUS={status}")
 print(f"PARETO_STATUS={pareto_status} LEGACY_DEBT_ITEMS={legacy_debt_lines}")
-rsi_home_env = os.environ.get("CONDUCTOR_RSI_HOME")
-rsi_home = (Path.home() / ".agents" / "rsi") if rsi_home_env is None else (Path(rsi_home_env) if rsi_home_env.strip() else None)
-rsi_py = (rsi_home / "rsi.py") if rsi_home is not None else None
-rsi_reg = (rsi_home / "registry.json") if rsi_home is not None else None
-if rsi_py is not None and rsi_reg is not None and rsi_py.is_file() and rsi_reg.is_file() and mode == "audit":
-    try:
-        reg_data = json.loads(rsi_reg.read_text(encoding="utf-8"))
-        matched_proj = next(
-            (
-                k
-                for k, v in (reg_data.get("projects") or {}).items()
-                if Path(str(v.get("path") if isinstance(v, dict) else v)).resolve() == main_root.resolve()
-            ),
-            None,
-        )
-    except Exception:
-        matched_proj = None
-    if matched_proj:
-        rc_rsi, out_rsi, _ = run([sys.executable, "-I", "-B", str(rsi_py), "should-run"], timeout=5)
-        if rc_rsi == 0 and out_rsi:
-            try:
-                rj = json.loads(out_rsi)
-                if isinstance(rj, dict) and rj.get("should_run") is True:
-                    raw_anoms = rj.get("anomalies")
-                    if isinstance(raw_anoms, list):
-                        anoms = ",".join(cl.sanitize_single_line(str(a), 80) for a in raw_anoms if a is not None) or "none"
-                    else:
-                        anoms = "none"
-                    raw_slices = rj.get("per_project_slices")
-                    slices_obj = raw_slices if isinstance(raw_slices, dict) else {}
-                    reason_s = cl.sanitize_single_line(str(rj.get("reason") or "unknown"), 60)
-                    slices_s = cl.sanitize_single_line(json.dumps(slices_obj, separators=(",", ":")), 120)
-                    print(f"RSI_STATUS=DUE reason={reason_s} slices={slices_s} anomalies={anoms}")
-            except Exception:
-                pass
+if mode == "audit":
+    rsi_info = probe_rsi()
+    if rsi_info:
+        anoms = ",".join(rsi_info["anomalies"]) or "none"
+        print(f"RSI_STATUS=DUE reason={rsi_info['reason']} slices={rsi_info['slices']} anomalies={anoms}")
 print(f"LEDGER_PATH={state_path}")
 print(
     f"LEDGER_LINES={line_count}/{max_lines} updated_at={updated_at or 'UNKNOWN'} "

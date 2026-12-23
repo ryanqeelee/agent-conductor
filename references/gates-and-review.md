@@ -29,6 +29,19 @@ Companion skills: **`code-review`** (two-axis Standards + Spec audit), **`tdd`**
 - **Unverifiable claims**: Claims unverifiable against primary source are downgraded by the coordinator rather than entering blind ping-pong loops.
 - **`PASS_WITH_MINOR`**: Only genuinely non-blocking polish items; never use it to waive explicit acceptance requirements.
 
+### Tiered Cross-Vendor Review (Default Tier 1, Narrow Tier 2, Phase-Boundary Tier 3)
+
+Keep review overhead proportional without eroding cross-vendor independence:
+- **Tier 1 (Default — always takes precedence)**: Full independent cross-vendor review (always pass `--keep-session` so follow-up fixes can resume cleanly) for core engines, shared contracts, new features, security, concurrency, multi-blocker reworks, governance/protocol rules, mixed/unknown-author branches, or any line authored, edited, or dictated verbatim by the coordinator.
+  - **`BLOCK` clearance**: Every `BLOCK` is cleared by the issuing reviewer via `--resume <session_id>`. If the original session is lost/expired or that vendor is exhausted/unavailable, run a **fresh** independent review (same vendor when available, otherwise an authorized non-author replacement vendor after escalation) carrying the full diff AND the complete list of prior outstanding blockers — never allow Tier 2 to clear or split a `BLOCK`.
+- **Tier 2 (Strict Closed Whitelist — coordinator direct-check only when ALL actual authors ≠ coordinator's vendor AND coordinator wrote, edited, or dictated 0 lines)**:
+  1. **`PASS_WITH_MINOR` polish follow-up**: cites exact prior review item IDs, `reviewed_sha..fix_sha` only, already-reviewed files only, ≤2 items, ≤40 net production diff lines, non-concurrency, no new files/exports/schema/prompt/cache changes, at most once per branch.
+  2. **Pure test-expectation alignment to an already-reviewed contract SHA**: test files only, `TEST_DELTA_MANIFEST` `del_assert=0`, no assertion weakening (e.g., `Equal` → `Contains` / `InDelta`), red-before-green evidence verified.
+  3. **Pure non-governance docs**: excludes `AGENTS.md`, `SKILL.md`, workflow/governance rules, ADRs, hooks, gates, and test manifests.
+  - Mandatory Tier-2 checks: run `verify-branch.sh`, coordinator personally reads the full diff (never delegated to subagents), re-runs primary tests, explicitly verifies zero test-only production branches, and records every Tier-2 landing durably in `state.md` (`Settled Decisions & Landed Receipts`) or via squash trailer `Review-Tier: 2/<category>` so it survives `/clear` and rotation.
+  - **Zero-defect circuit breaker**: 1 escaped defect from any Tier-2 category immediately suspends that category back to Tier 1 until explicitly re-approved **by the human user**.
+- **Tier 3 (Phase-Boundary Cold-Eye Spot-Check)**: Pass the wave's durable Tier-2 landing manifest (from `state.md` / `Review-Tier: 2/*` trailers) as fixed input into the phase-boundary external-vendor cold-eye audit (no extra per-PR gate).
+
 ### Incremental Review Invalidation Matrix
 
 Reuse a reviewer session (`--keep-session` / `--resume <id>`) with `prev_sha..new_sha` ONLY when the first condition holds:

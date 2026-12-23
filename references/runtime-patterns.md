@@ -32,11 +32,13 @@ Load this reference when managing sessions, performing protocol cutovers, tuning
     "coordinator_session": "conductor-demo",
     "coordinator_vendor": "agy",
     "coordinator_epoch": 0,
+    "default_worker_effort": "high",
     "heavy_lock_cmd": "tools/heavy.sh",
     "specialists": ["claude-demo-eval"]
   }
   ```
-  - Read/update via `scripts/tmux-lane.sh config --repo . [--set-slug ...] [--set-coordinator-session ...] [--set-coordinator-vendor agy|claude|codex] [--set-heavy-lock ...] [--set-specialists ...]`.
+  - Read/update via `scripts/tmux-lane.sh config --repo . [--set-slug ...] [--set-coordinator-session ...] [--set-coordinator-vendor agy|claude|codex] [--set-default-effort high|xhigh|max|medium|low|""] [--set-heavy-lock ...] [--set-specialists ...]`.
+  - **Effort-level pre-dispatch guard**: When `default_worker_effort` is configured (or `--require-effort <lvl>` is passed), `tmux-lane.sh send` inspects anchored live TUI chrome via `detect_pane_effort` (re-verifying pane readiness & effort after `--clear`) and fails closed whenever the vendor is unsupported, effort evidence is unavailable, or detected effort ordinally falls below required (`low < default=medium < high < xhigh=max`; pass `--require-effort any` to override intentionally).
   - Default `project_slug` derives from the **main repo root** (`<git-common-dir>` parent), never from a linked worktree folder name.
   - `tmux-lane.sh ensure` is **worker-only** (`agy|claude|codex`; refuses `conductor`), injects `ORCHESTRATOR_DEPTH=1`, `CONDUCTOR_ROLE=worker`, `CONDUCTOR_RUN_ID`, and `CONDUCTOR_COORDINATOR` **at process creation**, and verifies existing sessions before reuse.
   - `tmux-lane.sh send|answer|kill` refuse to run from depth-1 processes (`rc=77`) and refuse to target `coordinator_session` / `conductor-*` even when invoked outside tmux.
@@ -131,7 +133,7 @@ Long coordinator sessions fail via **Context Rot** and **lossy auto-compaction**
 
 1. **Pointer-first context diet**: Keep raw diffs, logs, screenshots, and full reports on disk; hold only paths + 3-line verdicts + exact `file:line` blockers in context.
 2. **Bounded rolling state ledger (`scripts/state-ledger.sh`)**: Store `<git-common-dir>/conductor/state.md` capped at **`<=120` lines** (`North Star & Active User Rulings`, `Settled Decisions & Why-Not-X`, `Active Lanes`, `Blockers / Legacy Debt / Next Queue`, `Last Verified Ground Truth`). Archive retired rows to `archive.md`.
-3. **Single-page derived status (`scripts/state-ledger.sh status`)**: Generates an on-demand, read-only overview (`<=40` lines) directly from `state.md`, `config.json`, git worktrees, project-scoped tmux panes, and the authoritative heavy log — no daemon, no browser dashboard, no second source of truth.
+3. **Single-page derived status & silent red-light health (`scripts/state-ledger.sh status`)**: Generates an on-demand, read-only overview (`<=40` lines) directly from `state.md`, `config.json`, git worktrees, project-scoped tmux panes, and the authoritative heavy log — no daemon, no browser dashboard, no second source of truth. When healthy, health diagnostics stay silent; only when attention is needed does line 2 emit a compact `RED_LIGHTS:` strip combining `ROTATE_NOW`/`ROTATE_SOON` (when running in Antigravity with `ANTIGRAVITY_CONVERSATION_ID`; degrades silently to `OK` on other CLIs) and optional global RSI **Class A pure-friction anomalies** (heavy fail rate, gate regression, slow non-failfast failures, recent serial gate bursts, multi-round `r2_plus_block_rate`, tool exec errors, cache drops, north-star staleness). Routine cadence/calibration (`workload_cadence`) and **Class B complexity-sensitive advisories** (slice size, absolute gate duration, R1 block rate) stay in `audit` / `rsi.py report` and never emit `RED_LIGHTS:`; thresholds evolve via recorded false-alarm / miss evidence rather than static dogma.
 4. **Attention recitation & planned checkpoints**: Run `state-ledger.sh recite` at phase switches. Before planned `/compact` or coordinator handoff, flush `state.md` and pass `state-ledger.sh checkpoint-check`.
 5. **Zero-trust-summary recovery order (post-compaction, sleep, or crash)**:
    - Run `scripts/state-ledger.sh audit --repo .` and `scripts/state-ledger.sh recite --repo .` (plus `status` if checking live panes).

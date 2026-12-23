@@ -40,6 +40,7 @@ PROXY_URL_KEYS: frozenset[str] = frozenset(
     ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy")
 )
 VALID_VENDORS: frozenset[str] = frozenset(("agy", "claude", "codex"))
+VALID_EFFORTS: frozenset[str] = frozenset(("low", "medium", "high", "xhigh", "max"))
 
 
 def sanitize_slug(raw: str) -> str:
@@ -65,6 +66,7 @@ def default_config(default_slug: str = "") -> dict[str, Any]:
         "coordinator_vendor": "",
         "coordinator_epoch": 0,
         "heavy_lock_cmd": "",
+        "default_worker_effort": "",
         "specialists": [],
         "configured": False,
         "config_path": "",
@@ -180,6 +182,13 @@ def load_config(cfg_path: Path, default_slug: str = "", *, strict: bool = True) 
     heavy_lock_cmd = sanitize_single_line(
         _expect_str_field(raw_data, "heavy_lock_cmd", "", cfg_path, strict)
     )
+    default_worker_effort = _expect_str_field(
+        raw_data, "default_worker_effort", "", cfg_path, strict
+    ).strip().lower()
+    if strict and default_worker_effort and default_worker_effort not in VALID_EFFORTS:
+        raise ValueError(
+            f"conductor config {cfg_path}: invalid default_worker_effort {default_worker_effort!r}"
+        )
     if "specialists" not in raw_data:
         specialists: list[str] = []
     elif isinstance(raw_data["specialists"], list):
@@ -224,6 +233,7 @@ def load_config(cfg_path: Path, default_slug: str = "", *, strict: bool = True) 
         "coordinator_vendor": coord_vendor,
         "coordinator_epoch": coord_epoch,
         "heavy_lock_cmd": heavy_lock_cmd,
+        "default_worker_effort": default_worker_effort,
         "specialists": specialists,
         "configured": exists,
         "config_path": str(cfg_path),
@@ -235,6 +245,9 @@ def save_config(cfg_path: Path, data: dict[str, Any]) -> None:
     raw_epoch = data.get("coordinator_epoch", 0)
     if isinstance(raw_epoch, bool) or not isinstance(raw_epoch, int) or raw_epoch < 0:
         raise ValueError(f"invalid coordinator_epoch {raw_epoch!r}")
+    eff = str(data.get("default_worker_effort") or "").strip().lower()
+    if eff and eff not in VALID_EFFORTS:
+        raise ValueError(f"invalid default_worker_effort {eff!r}")
     payload = {
         "protocol_version": int(data.get("protocol_version") or 2),
         "project_slug": str(data.get("project_slug") or ""),
@@ -244,6 +257,8 @@ def save_config(cfg_path: Path, data: dict[str, Any]) -> None:
         "heavy_lock_cmd": sanitize_single_line(str(data.get("heavy_lock_cmd") or "")),
         "specialists": [sanitize_single_line(str(x)) for x in (data.get("specialists") or []) if sanitize_single_line(str(x))],
     }
+    if eff:
+        payload["default_worker_effort"] = eff
     tmp = cfg_path.with_name(f".{cfg_path.name}.tmp.{os.getpid()}")
     tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     os.replace(tmp, cfg_path)
